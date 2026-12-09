@@ -58,7 +58,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 # through `kcmp(2)`, as systemd does: rustix has neither.
 libc = { version = "0.2.191", optional = true }
 # Passes file descriptors over the notification socket and through the sockets of the queues.
-zocket = "0.1.0"
+zocket = "0.2.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The benchmarks, through CodSpeed's build of criterion, which times them as criterion does
