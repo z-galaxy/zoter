@@ -9,8 +9,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::remove_file,
-    io::{self, ErrorKind, IoSliceMut},
-    mem::MaybeUninit,
+    io::{self, ErrorKind},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd, RawFd},
         unix::{net::UnixDatagram, process::CommandExt},
@@ -25,15 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::{
-    cmsg_space,
-    io::fcntl_dupfd_cloexec,
-    net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
-};
+use rustix::io::fcntl_dupfd_cloexec;
 
 use crate::{
     Error, Passed, Result, Store,
-    notifier::{MAX_FDS, Notifier},
+    notifier::Notifier,
     passed::START,
     queue::{self, Queue},
 };
@@ -458,26 +453,10 @@ fn process(state: &mut State, text: &str, fds: Vec<OwnedFd>) {
 /// The next notification that `socket` gets, with the file descriptors that come with it.
 fn receive(socket: &UnixDatagram) -> io::Result<(String, Vec<OwnedFd>)> {
     let mut text = [0; MAX_NOTIFICATION];
-    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let received = recvmsg(
-        socket,
-        &mut [IoSliceMut::new(&mut text)],
-        &mut control,
-        RecvFlags::CMSG_CLOEXEC,
-    )?;
-    // Every file descriptor is taken, so that none stays open in the kernel.
-    let fds = control
-        .drain()
-        .filter_map(|message| match message {
-            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let text = String::from_utf8_lossy(&text[..received.bytes]).into_owned();
+    let received = zocket::recvmsg(socket, &mut text)?;
+    let text = String::from_utf8_lossy(&text[..received.len]).into_owned();
 
-    Ok((text, fds))
+    Ok((text, received.fds))
 }
 
 /// Whether `a` and `b` are of the same open file description, as systemd tells through `kcmp(2)`,

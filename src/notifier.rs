@@ -5,22 +5,20 @@ use std::{
     env,
     ffi::OsStr,
     io::IoSlice,
-    mem::MaybeUninit,
     os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::ffi::OsStrExt,
+        fd::{AsFd, BorrowedFd},
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
     },
     time::{Duration, Instant},
 };
 
 use rustix::{
-    cmsg_space,
     event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, retry_on_intr},
-    net::{
-        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
-        SocketFlags, SocketType, sendmsg_addr, socket_with,
-    },
     pipe::{PipeFlags, pipe_with},
 };
 
@@ -39,8 +37,8 @@ use crate::{Error, Result};
 /// says nothing back, so [`barrier`](Self::barrier) is how to tell that it got to the messages.
 #[derive(Debug)]
 pub(crate) struct Notifier {
-    socket: OwnedFd,
-    address: SocketAddrUnix,
+    socket: UnixDatagram,
+    address: SocketAddr,
 }
 
 impl Notifier {
@@ -63,7 +61,8 @@ impl Notifier {
     /// [`Error::Environment`]. systemd also has `vsock:` addresses, which a virtual machine uses to
     /// tell its host that it has booted. zoter doesn't support them: they fail with
     /// [`Error::Environment`] too, like any other address that is neither a path nor an abstract
-    /// name. A name too long for a socket address fails with [`Error::Io`] of `ENAMETOOLONG`.
+    /// name. A name too long for a socket address, of more than 107 bytes, fails with
+    /// [`Error::Io`] of `ENAMETOOLONG`.
     pub(crate) fn new(address: impl AsRef<OsStr>) -> Result<Self> {
         let address = match address.as_ref().as_bytes() {
             [b'/' | b'@'] => {
@@ -71,8 +70,16 @@ impl Notifier {
                     "the notification socket has no name".to_owned(),
                 ));
             }
-            path @ [b'/', ..] => SocketAddrUnix::new(path).map_err(Error::os)?,
-            [b'@', name @ ..] => SocketAddrUnix::new_abstract_name(name).map_err(Error::os)?,
+            path @ [b'/', ..] => {
+                check_address_len(path)?;
+
+                SocketAddr::from_pathname(OsStr::from_bytes(path))?
+            }
+            [b'@', name @ ..] => {
+                check_address_len(name)?;
+
+                SocketAddr::from_abstract_name(name)?
+            }
             other => {
                 return Err(Error::Environment(format!(
                     "the notification socket `{}` is neither a path nor an abstract name",
@@ -80,13 +87,7 @@ impl Notifier {
                 )));
             }
         };
-        let socket = socket_with(
-            AddressFamily::UNIX,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .map_err(Error::os)?;
+        let socket = UnixDatagram::unbound()?;
 
         Ok(Self { socket, address })
     }
@@ -182,28 +183,21 @@ impl Notifier {
             return Err(Error::os(Errno::TOOBIG));
         }
 
-        let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        // A message with no file descriptors has no control data at all.
-        if !fds.is_empty() {
-            let fits = control.push(SendAncillaryMessage::ScmRights(fds));
-            debug_assert!(
-                fits,
-                "the space is for as many file descriptors as a message takes"
-            );
-        }
         let state = [IoSlice::new(state.as_bytes())];
-        sendmsg_addr(
-            &self.socket,
-            &self.address,
-            &state,
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-        .map_err(Error::os)?;
+        zocket::sendmsg_to(&self.socket, &state, fds, &self.address)?;
 
         Ok(())
     }
+}
+
+/// Check that `name`, the path or the abstract name of a socket, fits in a socket address, with
+/// room for the NUL after a path, as `sd_notify(3)` has it, or before an abstract name.
+fn check_address_len(name: &[u8]) -> Result<()> {
+    if name.len() > MAX_ADDRESS_LEN {
+        return Err(Error::os(Errno::NAMETOOLONG));
+    }
+
+    Ok(())
 }
 
 /// Check that `name` is one that systemd takes for a stored file descriptor, and not empty.
@@ -232,20 +226,18 @@ fn remaining(deadline: Option<Instant>) -> Option<Timespec> {
 /// How many file descriptors fit in a message: `SCM_MAX_FD` of Linux, as unix(7) tells.
 pub(crate) const MAX_FDS: usize = 253;
 
+/// The longest path or abstract name of a socket that fits in a socket address: the 108 bytes of
+/// `sun_path`, but for the NUL after a path, or before an abstract name.
+const MAX_ADDRESS_LEN: usize = 107;
+
 /// The longest name that systemd takes for a stored file descriptor.
 pub(crate) const MAX_NAME_LEN: usize = 255;
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::remove_file, io::IoSliceMut, path::PathBuf, sync::mpsc::channel, thread};
+    use std::{fs::remove_file, os::fd::OwnedFd, path::PathBuf, sync::mpsc::channel, thread};
 
-    use rustix::{
-        io::write,
-        net::{
-            RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, bind, recvmsg,
-            sockopt::{Timeout, set_socket_timeout},
-        },
-    };
+    use rustix::io::write;
 
     use super::*;
     use crate::test_utils::{in_own_process, pipe, read_byte, unique_name, unique_path};
@@ -382,9 +374,9 @@ mod tests {
         // The socket of the notifier is not connected, so these don't need a manager.
         Notifier::new("/run/systemd/notify").unwrap();
         Notifier::new("@/org/freedesktop/systemd1/notify").unwrap();
-        // The longest names that fit a socket address: 108 bytes for a path, 107 for an abstract
+        // The longest names that fit a socket address: 107 bytes, for a path as for an abstract
         // name.
-        Notifier::new(format!("/{}", "a".repeat(107))).unwrap();
+        Notifier::new(format!("/{}", "a".repeat(106))).unwrap();
         Notifier::new(format!("@{}", "a".repeat(107))).unwrap();
 
         for address in ["/", "@"] {
@@ -409,7 +401,7 @@ mod tests {
             );
         }
         for address in [
-            format!("/{}", "a".repeat(108)),
+            format!("/{}", "a".repeat(107)),
             format!("@{}", "a".repeat(108)),
         ] {
             let error = Notifier::new(&address).unwrap_err();
@@ -499,7 +491,7 @@ mod tests {
 
     /// A socket that a notifier sends to: the notification socket of the manager.
     struct Manager {
-        socket: OwnedFd,
+        socket: UnixDatagram,
         /// The file of the socket, if it's not an abstract one.
         path: Option<PathBuf>,
     }
@@ -507,31 +499,24 @@ mod tests {
     impl Manager {
         fn at_path() -> (Self, Notifier) {
             let path = unique_path();
-            let address = SocketAddrUnix::new(&path).unwrap();
-            let manager = Self::bind(&address, Some(path.clone()));
+            let manager = Self::new(UnixDatagram::bind(&path).unwrap(), Some(path.clone()));
 
             (manager, Notifier::new(&path).unwrap())
         }
 
         fn at_abstract_name() -> (Self, Notifier) {
             let name = unique_name();
-            let address = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
-            let manager = Self::bind(&address, None);
+            let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+            let manager = Self::new(UnixDatagram::bind_addr(&address).unwrap(), None);
 
             (manager, Notifier::new(format!("@{name}")).unwrap())
         }
 
-        fn bind(address: &SocketAddrUnix, path: Option<PathBuf>) -> Self {
-            let socket = socket_with(
-                AddressFamily::UNIX,
-                SocketType::DGRAM,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .unwrap();
-            bind(&socket, address).unwrap();
+        fn new(socket: UnixDatagram, path: Option<PathBuf>) -> Self {
             // Fail, rather than wait for ever, for a message that never comes.
-            set_socket_timeout(&socket, Timeout::Recv, Some(Duration::from_secs(10))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
 
             Self { socket, path }
         }
@@ -539,31 +524,12 @@ mod tests {
         /// The next message: its text, and the file descriptors that come with it.
         fn receive(&self) -> (String, Vec<OwnedFd>) {
             let mut text = [0; 8192];
-            let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let message = recvmsg(
-                &self.socket,
-                &mut [IoSliceMut::new(&mut text)],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-            .unwrap();
-            assert!(
-                !message
-                    .flags
-                    .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            );
-
-            let mut fds = Vec::new();
-            for message in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(received) = message {
-                    fds.extend(received);
-                }
-            }
+            let received = zocket::recvmsg(&self.socket, &mut text).unwrap();
+            assert!(!received.truncated && !received.control_truncated);
 
             (
-                String::from_utf8(text[..message.bytes].to_vec()).unwrap(),
-                fds,
+                String::from_utf8(text[..received.len].to_vec()).unwrap(),
+                received.fds,
             )
         }
     }

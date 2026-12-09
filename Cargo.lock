@@ -783,6 +783,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
+name = "zocket"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e135c7bef2e32e630188d4cebaf2306b9e3a4cc5ce23998b5679ba4ef5398828"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "zoter"
 version = "0.2.0"
 dependencies = [
@@ -790,4 +799,5 @@ dependencies = [
  "libc",
  "rustix",
  "tracing",
+ "zocket",
 ]
