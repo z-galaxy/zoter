@@ -2,19 +2,13 @@
 //! the store as one.
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
-    mem::MaybeUninit,
+    io::{self, IoSlice},
     os::fd::{BorrowedFd, OwnedFd},
 };
 
 use rustix::{
-    cmsg_space,
-    io::{Errno, retry_on_intr},
-    net::{
-        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg,
-        sendmsg, socketpair,
-    },
+    io::{Errno, ioctl_fionbio},
+    net::{AddressFamily, SocketFlags, SocketType, socketpair},
 };
 
 use crate::{Error, Result, notifier::MAX_FDS};
@@ -49,11 +43,12 @@ impl Queue {
     /// An empty queue.
     pub(crate) fn new() -> io::Result<Self> {
         // A socket of sequenced packets keeps the datagrams apart, and in order, and tells that the
-        // queue ended once the end that they were pushed into is closed.
+        // queue ended once the end that they were pushed into is closed. It doesn't block, so that
+        // a push to a full queue fails, rather than wait for room that never comes.
         let (sending, queue) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
             None,
         )?;
 
@@ -72,28 +67,12 @@ impl Queue {
             return Err(Errno::TOOBIG.into());
         }
 
-        let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        if !fds.is_empty() {
-            let fits = control.push(SendAncillaryMessage::ScmRights(fds));
-            debug_assert!(
-                fits,
-                "the space is for as many file descriptors as a datagram takes"
-            );
-        }
         let index = index.to_le_bytes();
-        let pushed = retry_on_intr(|| {
-            sendmsg(
-                &self.sending,
-                &[IoSlice::new(&index)],
-                &mut control,
-                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-            )
-        });
+        let pushed = retry_on_intr(|| zocket::sendmsg(&self.sending, &[IoSlice::new(&index)], fds));
         match pushed {
             Ok(_) => Ok(true),
-            Err(Errno::AGAIN) => Ok(false),
-            Err(e) => Err(e.into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -122,46 +101,48 @@ pub(crate) fn take<F>(socket: BorrowedFd<'_>, mut each: F) -> Result<()>
 where
     F: FnMut(u64, Vec<OwnedFd>, bool),
 {
+    // The end that the file descriptors were pushed into may be open still, somewhere, so a read
+    // past the last datagram would wait for one that never comes, on a queue that blocks, as those
+    // of zoter 0.2 and before do.
+    ioctl_fionbio(socket, true).map_err(Error::os)?;
     loop {
         let mut index = [0; INDEX_LEN];
-        let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let received = retry_on_intr(|| {
-            recvmsg(
-                socket,
-                &mut [IoSliceMut::new(&mut index)],
-                &mut control,
-                RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
-            )
-        });
-        let received = match received {
+        let received = match retry_on_intr(|| zocket::recvmsg(socket, &mut index)) {
             Ok(received) => received,
             // The end that the file descriptors were pushed into is open still, somewhere, and
             // nothing more is queued.
-            Err(Errno::AGAIN) => return Ok(()),
-            Err(e) => return Err(Error::os(e)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
         // Past the last datagram, as the end that they were pushed into is closed: every datagram
         // that a queue pushed has an index.
-        if received.bytes == 0 {
+        if received.len == 0 {
             return Ok(());
         }
-        if received.bytes != INDEX_LEN || received.flags.contains(ReturnFlags::TRUNC) {
+        if received.len != INDEX_LEN || received.truncated {
             return Err(Error::InvalidHandover(
                 "a datagram that no queue of file descriptors pushed".to_owned(),
             ));
         }
-        let fds = control
-            .drain()
-            .filter_map(|message| match message {
-                RecvAncillaryMessage::ScmRights(fds) => Some(fds),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let complete = !received.flags.contains(ReturnFlags::CTRUNC);
 
-        each(u64::from_le_bytes(index), fds, complete);
+        each(
+            u64::from_le_bytes(index),
+            received.fds,
+            !received.control_truncated,
+        );
+    }
+}
+
+/// Call `f` again for as long as a signal interrupts it.
+fn retry_on_intr<T, F>(mut f: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            result => return result,
+        }
     }
 }
 
@@ -171,11 +152,17 @@ const INDEX_LEN: usize = size_of::<u64>();
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
+    use std::{
+        os::fd::AsFd,
+        time::{Duration, Instant},
+    };
 
     use rustix::{
         io::{FdFlags, fcntl_getfd, write},
-        net::{send, sockopt::set_socket_send_buffer_size},
+        net::{
+            SendFlags, send,
+            sockopt::{Timeout, set_socket_send_buffer_size, set_socket_timeout},
+        },
         process::{Resource, getrlimit, setrlimit},
     };
 
@@ -288,6 +275,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(taken, [(3, 1)]);
+    }
+
+    /// A queue that blocks, as those of zoter 0.2 and before do, ends where nothing more is queued
+    /// all the same, while the end that the file descriptors were pushed into is open still.
+    #[test]
+    fn blocking_and_open_still() {
+        let (sending, queue) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        // A read past the last datagram ends with the timeout, rather than wait for ever, if the
+        // queue still blocks.
+        set_socket_timeout(&queue, Timeout::Recv, Some(Duration::from_secs(10))).unwrap();
+        let queue = Queue { sending, queue };
+        let (_read, write) = pipe();
+        assert!(queue.push(3, &[write.as_fd()]).unwrap());
+
+        let start = Instant::now();
+        let mut taken = Vec::new();
+        take(queue.queue.as_fd(), |index, fds, _| {
+            taken.push((index, fds.len()))
+        })
+        .unwrap();
+        assert_eq!(taken, [(3, 1)]);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the read past the last datagram waited"
+        );
     }
 
     /// Taking file descriptors out of a socket that no queue filled fails on a datagram without an

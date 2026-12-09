@@ -5,22 +5,20 @@ use std::{
     env,
     ffi::OsStr,
     io::IoSlice,
-    mem::MaybeUninit,
     os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::ffi::OsStrExt,
+        fd::{AsFd, BorrowedFd},
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
     },
     time::{Duration, Instant},
 };
 
 use rustix::{
-    cmsg_space,
     event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, retry_on_intr},
-    net::{
-        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
-        SocketFlags, SocketType, sendmsg_addr, socket_with,
-    },
     pipe::{PipeFlags, pipe_with},
 };
 
@@ -39,8 +37,8 @@ use crate::{Error, Result};
 /// says nothing back, so [`barrier`](Self::barrier) is how to tell that it got to the messages.
 #[derive(Debug)]
 pub(crate) struct Notifier {
-    socket: OwnedFd,
-    address: SocketAddrUnix,
+    socket: UnixDatagram,
+    address: SocketAddr,
 }
 
 impl Notifier {
@@ -75,12 +73,12 @@ impl Notifier {
             path @ [b'/', ..] => {
                 check_address_len(path)?;
 
-                SocketAddrUnix::new(path).map_err(Error::os)?
+                SocketAddr::from_pathname(OsStr::from_bytes(path))?
             }
             [b'@', name @ ..] => {
                 check_address_len(name)?;
 
-                SocketAddrUnix::new_abstract_name(name).map_err(Error::os)?
+                SocketAddr::from_abstract_name(name)?
             }
             other => {
                 return Err(Error::Environment(format!(
@@ -89,13 +87,7 @@ impl Notifier {
                 )));
             }
         };
-        let socket = socket_with(
-            AddressFamily::UNIX,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .map_err(Error::os)?;
+        let socket = UnixDatagram::unbound()?;
 
         Ok(Self { socket, address })
     }
@@ -191,25 +183,8 @@ impl Notifier {
             return Err(Error::os(Errno::TOOBIG));
         }
 
-        let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        // A message with no file descriptors has no control data at all.
-        if !fds.is_empty() {
-            let fits = control.push(SendAncillaryMessage::ScmRights(fds));
-            debug_assert!(
-                fits,
-                "the space is for as many file descriptors as a message takes"
-            );
-        }
         let state = [IoSlice::new(state.as_bytes())];
-        sendmsg_addr(
-            &self.socket,
-            &self.address,
-            &state,
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-        .map_err(Error::os)?;
+        zocket::sendmsg_to(&self.socket, &state, fds, &self.address)?;
 
         Ok(())
     }
@@ -260,15 +235,9 @@ pub(crate) const MAX_NAME_LEN: usize = 255;
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::remove_file, io::IoSliceMut, path::PathBuf, sync::mpsc::channel, thread};
+    use std::{fs::remove_file, os::fd::OwnedFd, path::PathBuf, sync::mpsc::channel, thread};
 
-    use rustix::{
-        io::write,
-        net::{
-            RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, bind, recvmsg,
-            sockopt::{Timeout, set_socket_timeout},
-        },
-    };
+    use rustix::io::write;
 
     use super::*;
     use crate::test_utils::{in_own_process, pipe, read_byte, unique_name, unique_path};
@@ -522,7 +491,7 @@ mod tests {
 
     /// A socket that a notifier sends to: the notification socket of the manager.
     struct Manager {
-        socket: OwnedFd,
+        socket: UnixDatagram,
         /// The file of the socket, if it's not an abstract one.
         path: Option<PathBuf>,
     }
@@ -530,31 +499,24 @@ mod tests {
     impl Manager {
         fn at_path() -> (Self, Notifier) {
             let path = unique_path();
-            let address = SocketAddrUnix::new(&path).unwrap();
-            let manager = Self::bind(&address, Some(path.clone()));
+            let manager = Self::new(UnixDatagram::bind(&path).unwrap(), Some(path.clone()));
 
             (manager, Notifier::new(&path).unwrap())
         }
 
         fn at_abstract_name() -> (Self, Notifier) {
             let name = unique_name();
-            let address = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
-            let manager = Self::bind(&address, None);
+            let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+            let manager = Self::new(UnixDatagram::bind_addr(&address).unwrap(), None);
 
             (manager, Notifier::new(format!("@{name}")).unwrap())
         }
 
-        fn bind(address: &SocketAddrUnix, path: Option<PathBuf>) -> Self {
-            let socket = socket_with(
-                AddressFamily::UNIX,
-                SocketType::DGRAM,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .unwrap();
-            bind(&socket, address).unwrap();
+        fn new(socket: UnixDatagram, path: Option<PathBuf>) -> Self {
             // Fail, rather than wait for ever, for a message that never comes.
-            set_socket_timeout(&socket, Timeout::Recv, Some(Duration::from_secs(10))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
 
             Self { socket, path }
         }
@@ -562,31 +524,12 @@ mod tests {
         /// The next message: its text, and the file descriptors that come with it.
         fn receive(&self) -> (String, Vec<OwnedFd>) {
             let mut text = [0; 8192];
-            let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let message = recvmsg(
-                &self.socket,
-                &mut [IoSliceMut::new(&mut text)],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-            .unwrap();
-            assert!(
-                !message
-                    .flags
-                    .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            );
-
-            let mut fds = Vec::new();
-            for message in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(received) = message {
-                    fds.extend(received);
-                }
-            }
+            let received = zocket::recvmsg(&self.socket, &mut text).unwrap();
+            assert!(!received.truncated && !received.control_truncated);
 
             (
-                String::from_utf8(text[..message.bytes].to_vec()).unwrap(),
-                fds,
+                String::from_utf8(text[..received.len].to_vec()).unwrap(),
+                received.fds,
             )
         }
     }
