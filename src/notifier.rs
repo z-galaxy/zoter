@@ -63,7 +63,8 @@ impl Notifier {
     /// [`Error::Environment`]. systemd also has `vsock:` addresses, which a virtual machine uses to
     /// tell its host that it has booted. zoter doesn't support them: they fail with
     /// [`Error::Environment`] too, like any other address that is neither a path nor an abstract
-    /// name. A name too long for a socket address fails with [`Error::Io`] of `ENAMETOOLONG`.
+    /// name. A name too long for a socket address, of more than 107 bytes, fails with
+    /// [`Error::Io`] of `ENAMETOOLONG`.
     pub(crate) fn new(address: impl AsRef<OsStr>) -> Result<Self> {
         let address = match address.as_ref().as_bytes() {
             [b'/' | b'@'] => {
@@ -71,8 +72,16 @@ impl Notifier {
                     "the notification socket has no name".to_owned(),
                 ));
             }
-            path @ [b'/', ..] => SocketAddrUnix::new(path).map_err(Error::os)?,
-            [b'@', name @ ..] => SocketAddrUnix::new_abstract_name(name).map_err(Error::os)?,
+            path @ [b'/', ..] => {
+                check_address_len(path)?;
+
+                SocketAddrUnix::new(path).map_err(Error::os)?
+            }
+            [b'@', name @ ..] => {
+                check_address_len(name)?;
+
+                SocketAddrUnix::new_abstract_name(name).map_err(Error::os)?
+            }
             other => {
                 return Err(Error::Environment(format!(
                     "the notification socket `{}` is neither a path nor an abstract name",
@@ -206,6 +215,16 @@ impl Notifier {
     }
 }
 
+/// Check that `name`, the path or the abstract name of a socket, fits in a socket address, with
+/// room for the NUL after a path, as `sd_notify(3)` has it, or before an abstract name.
+fn check_address_len(name: &[u8]) -> Result<()> {
+    if name.len() > MAX_ADDRESS_LEN {
+        return Err(Error::os(Errno::NAMETOOLONG));
+    }
+
+    Ok(())
+}
+
 /// Check that `name` is one that systemd takes for a stored file descriptor, and not empty.
 ///
 /// A newline isn't printable, so a name can't add assignments of its own to the message.
@@ -231,6 +250,10 @@ fn remaining(deadline: Option<Instant>) -> Option<Timespec> {
 
 /// How many file descriptors fit in a message: `SCM_MAX_FD` of Linux, as unix(7) tells.
 pub(crate) const MAX_FDS: usize = 253;
+
+/// The longest path or abstract name of a socket that fits in a socket address: the 108 bytes of
+/// `sun_path`, but for the NUL after a path, or before an abstract name.
+const MAX_ADDRESS_LEN: usize = 107;
 
 /// The longest name that systemd takes for a stored file descriptor.
 pub(crate) const MAX_NAME_LEN: usize = 255;
@@ -382,9 +405,9 @@ mod tests {
         // The socket of the notifier is not connected, so these don't need a manager.
         Notifier::new("/run/systemd/notify").unwrap();
         Notifier::new("@/org/freedesktop/systemd1/notify").unwrap();
-        // The longest names that fit a socket address: 108 bytes for a path, 107 for an abstract
+        // The longest names that fit a socket address: 107 bytes, for a path as for an abstract
         // name.
-        Notifier::new(format!("/{}", "a".repeat(107))).unwrap();
+        Notifier::new(format!("/{}", "a".repeat(106))).unwrap();
         Notifier::new(format!("@{}", "a".repeat(107))).unwrap();
 
         for address in ["/", "@"] {
@@ -409,7 +432,7 @@ mod tests {
             );
         }
         for address in [
-            format!("/{}", "a".repeat(108)),
+            format!("/{}", "a".repeat(107)),
             format!("@{}", "a".repeat(108)),
         ] {
             let error = Notifier::new(&address).unwrap_err();

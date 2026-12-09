@@ -107,8 +107,8 @@ impl Store {
     /// and fails with [`Error::Environment`]. systemd also has `vsock:` addresses, which a virtual
     /// machine uses to tell its host that it has booted. zoter doesn't support them: they fail
     /// with [`Error::Environment`] too, like any other address that is neither a path nor an
-    /// abstract name. A name too long for a socket address fails with [`Error::Io`] of
-    /// `ENAMETOOLONG`.
+    /// abstract name. A name too long for a socket address, of more than 107 bytes, fails with
+    /// [`Error::Io`] of `ENAMETOOLONG`.
     pub fn from_env(key: &str, passed: &Passed) -> Result<Self> {
         let notifier = Notifier::from_env()?.ok_or(Error::NoManager)?;
         let max = fd_store_max().ok_or(Error::NoStore)?;
