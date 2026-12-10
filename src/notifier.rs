@@ -4,25 +4,26 @@
 use std::{
     env,
     ffi::OsStr,
-    io::IoSlice,
+    io::{self, IoSlice},
+    mem,
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd},
         linux::net::SocketAddrExt,
         unix::{
             ffi::OsStrExt,
             net::{SocketAddr, UnixDatagram},
         },
     },
+    ptr,
     time::{Duration, Instant},
 };
 
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    io::{Errno, retry_on_intr},
-    pipe::{PipeFlags, pipe_with},
-};
+use rustix::io::Errno;
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    sys::{cvt, retry_on_intr},
+};
 
 /// The notification socket of the service manager, `$NOTIFY_SOCKET`, as `sd_notify(3)` has it.
 ///
@@ -158,15 +159,26 @@ impl Notifier {
         // The manager has the only other copy of the write end once this sends it, and closes it
         // once it gets to the message, which hangs up the read end.
         let read = {
-            let (read, write) = pipe_with(PipeFlags::CLOEXEC).map_err(Error::os)?;
+            let (read, write) = io::pipe()?;
             self.notify_with_fds("BARRIER=1", &[write.as_fd()])?;
 
             read
         };
 
-        // A hang-up is reported whether `poll` is asked for it or not.
-        let mut fds = [PollFd::new(&read, PollFlags::empty())];
-        match retry_on_intr(|| poll(&mut fds, remaining(deadline).as_ref())).map_err(Error::os)? {
+        // A hang-up is reported whether `ppoll` is asked for it or not.
+        let mut fd = libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        let ready = retry_on_intr(|| {
+            let timeout = remaining(deadline);
+            let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
+            // SAFETY: The call reads the `pollfd` of `fd` and the `timespec` of `timeout`, if there
+            // is one, and writes the `revents` of `fd`, and nothing else.
+            cvt(unsafe { libc::ppoll(&mut fd, 1, timeout, ptr::null()) })
+        })?;
+        match ready {
             0 => Err(Error::TimedOut),
             _ => Ok(()),
         }
@@ -215,12 +227,17 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// How long `poll` is to wait until `deadline`: not at all once it has passed, and for ever if
-/// there is none, or if what is left is too long for a `Timespec`.
-fn remaining(deadline: Option<Instant>) -> Option<Timespec> {
+/// How long `ppoll` is to wait until `deadline`: not at all once it has passed, and for ever if
+/// there is none, or if what is left is too long for a `timespec`.
+fn remaining(deadline: Option<Instant>) -> Option<libc::timespec> {
     let left = deadline?.saturating_duration_since(Instant::now());
+    // SAFETY: A `timespec` is integers, and padding on some targets, for which zeros are valid.
+    let mut timespec: libc::timespec = unsafe { mem::zeroed() };
+    timespec.tv_sec = left.as_secs().try_into().ok()?;
+    // Fewer than a billion, which the `tv_nsec` of every target holds.
+    timespec.tv_nsec = left.subsec_nanos() as _;
 
-    Timespec::try_from(left).ok()
+    Some(timespec)
 }
 
 /// How many file descriptors fit in a message: `SCM_MAX_FD` of Linux, as unix(7) tells.
