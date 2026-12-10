@@ -11,7 +11,7 @@ use rustix::{
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
 };
 
-use crate::{Error, Result, notifier::MAX_FDS};
+use crate::{Error, Result, notifier::MAX_FDS, sys::retry_on_intr};
 
 /// A unix socket that holds file descriptors in its queue, and so takes any number of them through
 /// the store as one: [`push`](Self::push) them into it, store the socket that
@@ -130,19 +130,6 @@ where
             received.fds,
             !received.control_truncated,
         );
-    }
-}
-
-/// Call `f` again for as long as a signal interrupts it.
-fn retry_on_intr<T, F>(mut f: F) -> io::Result<T>
-where
-    F: FnMut() -> io::Result<T>,
-{
-    loop {
-        match f() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            result => return result,
-        }
     }
 }
 

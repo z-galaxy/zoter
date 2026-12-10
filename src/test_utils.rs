@@ -1,8 +1,8 @@
 //! What the unit tests share.
 
 use std::{
-    env,
-    os::fd::{OwnedFd, RawFd},
+    env, io,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::{self, Command},
     sync::atomic::{AtomicUsize, Ordering},
@@ -24,6 +24,15 @@ pub(crate) fn read_byte(fd: &OwnedFd) -> u8 {
     assert_eq!(read(fd, &mut byte).unwrap(), 1);
 
     byte[0]
+}
+
+/// Whether `fd` closes on exec.
+pub(crate) fn is_cloexec(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: The call reads and writes no memory.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0, "{}", io::Error::last_os_error());
+
+    flags & libc::FD_CLOEXEC != 0
 }
 
 /// A name that no other test, or run of the tests, uses.

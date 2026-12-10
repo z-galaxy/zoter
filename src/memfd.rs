@@ -5,19 +5,18 @@
 //! writing to it, through any of its file descriptors, so the reader gets exactly what was written.
 
 use std::{
+    ffi::{CStr, CString},
     io,
+    mem::MaybeUninit,
     ops::Deref,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr, slice, thread,
     time::{Duration, Instant},
 };
 
-use rustix::{
-    buffer::spare_capacity,
-    fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fstat, ftruncate, memfd_create},
-    io::{Errno, pread, retry_on_intr},
-    mm::{Advice, MapFlags, ProtFlags, madvise, mmap, munmap},
-};
+use libc::{c_int, c_uint};
+
+use crate::sys::{cvt, retry_on_intr};
 
 /// A sealed memfd of `len` bytes, that `fill` fills in place: it is given the bytes of the memfd,
 /// zeros at first, mapped into memory.
@@ -37,11 +36,10 @@ where
     E: From<io::Error>,
 {
     let fd = new(name)?;
-    ftruncate(&fd, len as u64).map_err(io::Error::from)?;
+    truncate(fd.as_fd(), len)?;
     // No one can shrink the memfd under the mapping, which a write there would fault on, nor grow
     // it.
-    let seals = SealFlags::SHRINK | SealFlags::GROW;
-    fcntl_add_seals(&fd, seals).map_err(io::Error::from)?;
+    add_seals(fd.as_fd(), libc::F_SEAL_SHRINK | libc::F_SEAL_GROW)?;
     {
         let mut mapping = Mapping::shared(fd.as_fd(), len)?;
         mapping.populate()?;
@@ -89,10 +87,27 @@ pub(crate) fn read(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
         bytes.reserve(READ_CHUNK);
-        let offset = bytes.len() as u64;
-        if retry_on_intr(|| pread(fd, spare_capacity(&mut bytes), offset))? == 0 {
+        let offset = i64::try_from(bytes.len()).map_err(|_| os_error(libc::EOVERFLOW))?;
+        let spare = bytes.spare_capacity_mut();
+        let read = retry_on_intr(|| {
+            // SAFETY: The call writes `spare.len()` bytes at most, into `spare`, which has room
+            // for them.
+            let read = unsafe {
+                libc::pread64(
+                    fd.as_raw_fd(),
+                    spare.as_mut_ptr().cast(),
+                    spare.len(),
+                    offset,
+                )
+            };
+            // Negative only where the call failed.
+            usize::try_from(read).map_err(|_| io::Error::last_os_error())
+        })?;
+        if read == 0 {
             return Ok(bytes);
         }
+        // SAFETY: The call wrote `read` bytes into the spare capacity, from its start.
+        unsafe { bytes.set_len(bytes.len() + read) };
     }
 }
 
@@ -158,7 +173,7 @@ impl Mapping {
             // this process. Children forked from now on don't have this memory. Only `fill` of
             // `filled` could reach it in such a child: it would have to fork through `unsafe` code
             // of its own, and then use the slice that it was lent.
-            unsafe { madvise(mapping.start.cast(), len, Advice::LinuxDontFork) }?;
+            cvt(unsafe { libc::madvise(mapping.start.cast(), len, libc::MADV_DONTFORK) })?;
         }
 
         Ok(mapping)
@@ -167,18 +182,18 @@ impl Mapping {
     /// A private mapping of all of the memfd `fd`, to read, if it is sealed against shrinking and
     /// writing, so that no one changes what the mapping shows, and it stays as long.
     fn sealed(fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
-        let seals = SealFlags::SHRINK | SealFlags::WRITE;
-        if !fcntl_get_seals(fd).is_ok_and(|sealed| sealed.contains(seals)) {
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE;
+        if !self::seals(fd).is_ok_and(|sealed| sealed & seals == seals) {
             return Ok(None);
         }
-        Self::new(fd, fstat(fd)?.st_size, false).map(Some)
+        Self::new(fd, size(fd)?, false).map(Some)
     }
 
     /// A mapping of the first `len` bytes of the memfd `fd`, shared and writable if `writable`, or
     /// else private and read-only. It fails with `EOVERFLOW` for more bytes than a slice can have.
     fn new<L>(fd: BorrowedFd<'_>, len: L, writable: bool) -> io::Result<Self>
     where
-        L: TryInto<SliceLen, Error = Errno>,
+        L: TryInto<SliceLen, Error = io::Error>,
     {
         let len = len.try_into()?;
         // `mmap(2)` maps no empty range, and there is nothing to map then.
@@ -190,11 +205,15 @@ impl Mapping {
             });
         }
         let (prot, flags) = match writable {
-            true => (ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED),
-            false => (ProtFlags::READ, MapFlags::PRIVATE),
+            true => (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED),
+            false => (libc::PROT_READ, libc::MAP_PRIVATE),
         };
         // SAFETY: The kernel puts the mapping where nothing is mapped, as it is given no address.
-        let start = unsafe { mmap(ptr::null_mut(), len.get(), prot, flags, fd, 0) }?;
+        let start =
+            unsafe { libc::mmap(ptr::null_mut(), len.get(), prot, flags, fd.as_raw_fd(), 0) };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
 
         Ok(Self {
             start: start.cast(),
@@ -214,9 +233,9 @@ impl Mapping {
         }
         // SAFETY: The advice is for the memory of the mapping, and changes none of it: the kernel
         // allocates what it maps, as a write would.
-        match unsafe { madvise(self.start.cast(), len, Advice::LinuxPopulateWrite) } {
-            Ok(()) | Err(Errno::INVAL) => Ok(()),
-            Err(e) => Err(e.into()),
+        match cvt(unsafe { libc::madvise(self.start.cast(), len, libc::MADV_POPULATE_WRITE) }) {
+            Err(e) if e.raw_os_error() != Some(libc::EINVAL) => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -246,7 +265,7 @@ impl Drop for Mapping {
             return;
         }
         // SAFETY: The mapping is this one's, and no slice of it is left, as each borrows `self`.
-        let unmapped = unsafe { munmap(self.start.cast(), len) };
+        let unmapped = cvt(unsafe { libc::munmap(self.start.cast(), len) });
         debug_assert!(unmapped.is_ok(), "failed to unmap a memfd: {unmapped:?}");
     }
 }
@@ -266,11 +285,11 @@ impl SliceLen {
 }
 
 impl TryFrom<usize> for SliceLen {
-    type Error = Errno;
+    type Error = io::Error;
 
-    fn try_from(len: usize) -> Result<Self, Errno> {
+    fn try_from(len: usize) -> io::Result<Self> {
         if isize::try_from(len).is_err() {
-            return Err(Errno::OVERFLOW);
+            return Err(os_error(libc::EOVERFLOW));
         }
 
         Ok(Self(len))
@@ -278,25 +297,70 @@ impl TryFrom<usize> for SliceLen {
 }
 
 impl TryFrom<i64> for SliceLen {
-    type Error = Errno;
+    type Error = io::Error;
 
-    fn try_from(size: i64) -> Result<Self, Errno> {
-        let len = usize::try_from(size).map_err(|_| Errno::OVERFLOW)?;
+    fn try_from(size: i64) -> io::Result<Self> {
+        let len = usize::try_from(size).map_err(|_| os_error(libc::EOVERFLOW))?;
 
         Self::try_from(len)
     }
 }
 
 /// A memfd named `name`, empty, that can be sealed, and closes on exec.
+///
+/// It fails with `EINVAL` for a name with a NUL in it, as the kernel does for one that is too long.
 fn new(name: &str) -> io::Result<OwnedFd> {
-    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let name = CString::new(name).map_err(|_| os_error(libc::EINVAL))?;
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
     // With `vm.memfd_noexec=2`, the kernel refuses a memfd that can be made executable, and a
     // kernel before 6.3 doesn't know the flag that prevents that. This is what systemd does about
     // both.
-    match memfd_create(name, flags | MemfdFlags::NOEXEC_SEAL) {
-        Err(Errno::INVAL) => Ok(memfd_create(name, flags)?),
-        fd => Ok(fd?),
+    match memfd_create(&name, flags | libc::MFD_NOEXEC_SEAL) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => memfd_create(&name, flags),
+        fd => fd,
     }
+}
+
+/// A memfd named `name`, empty, made with `flags`.
+fn memfd_create(name: &CStr, flags: c_uint) -> io::Result<OwnedFd> {
+    // SAFETY: The call only reads `name`, a string that ends in a NUL.
+    let fd = cvt(unsafe { libc::memfd_create(name.as_ptr(), flags) })?;
+    // SAFETY: The call opened `fd`, which nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Make the memfd `fd` `len` bytes long.
+fn truncate(fd: BorrowedFd<'_>, len: usize) -> io::Result<()> {
+    let len = i64::try_from(len).map_err(|_| os_error(libc::EFBIG))?;
+    // SAFETY: The call reads and writes no memory.
+    cvt(unsafe { libc::ftruncate64(fd.as_raw_fd(), len) })?;
+
+    Ok(())
+}
+
+/// How long the file `fd` is, as `fstat(2)` gives it.
+fn size(fd: BorrowedFd<'_>) -> io::Result<i64> {
+    let mut stat = MaybeUninit::<libc::stat64>::uninit();
+    // SAFETY: The call writes a `stat64`, which `stat` has room for, and nothing else.
+    cvt(unsafe { libc::fstat64(fd.as_raw_fd(), stat.as_mut_ptr()) })?;
+    // SAFETY: The call succeeded, and so wrote all of it.
+    let stat = unsafe { stat.assume_init() };
+
+    Ok(stat.st_size)
+}
+
+/// The seals of the memfd `fd`, `F_SEAL_*` flags.
+fn seals(fd: BorrowedFd<'_>) -> io::Result<c_int> {
+    // SAFETY: The call reads and writes no memory.
+    cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) })
+}
+
+/// Add `seals`, `F_SEAL_*` flags, to those of the memfd `fd`.
+fn add_seals(fd: BorrowedFd<'_>, seals: c_int) -> io::Result<()> {
+    // SAFETY: The call takes the seals as an `int`, and reads and writes no memory.
+    cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) })?;
+
+    Ok(())
 }
 
 /// Seal the memfd `fd` against writes, and against more seals.
@@ -305,14 +369,20 @@ fn new(name: &str) -> io::Result<OwnedFd> {
 /// that inherited one keeps it until it unmaps it, execs, or exits. On `EBUSY`, this tries again
 /// until [`SEAL_TIMEOUT`] has passed.
 fn seal_writes(fd: BorrowedFd<'_>) -> io::Result<()> {
-    let seals = SealFlags::WRITE | SealFlags::SEAL;
     let deadline = Instant::now() + SEAL_TIMEOUT;
     loop {
-        match fcntl_add_seals(fd, seals) {
-            Err(Errno::BUSY) if Instant::now() < deadline => thread::sleep(SEAL_RETRY),
-            sealed => return Ok(sealed?),
+        match add_seals(fd, libc::F_SEAL_WRITE | libc::F_SEAL_SEAL) {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline => {
+                thread::sleep(SEAL_RETRY);
+            }
+            sealed => return sealed,
         }
     }
+}
+
+/// The error `errno` of the system.
+fn os_error(errno: c_int) -> io::Error {
+    io::Error::from_raw_os_error(errno)
 }
 
 /// How much room [`read`] makes for the next read, at least.
@@ -324,15 +394,14 @@ const SEAL_RETRY: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::ErrorKind, os::fd::AsRawFd};
-
-    use rustix::{
-        io::{FdFlags, fcntl_getfd, pwrite, write},
-        process::{Pid, WaitOptions, waitpid},
+    use std::{
+        fs::File,
+        io::{ErrorKind, Write},
+        os::unix::fs::FileExt,
     };
 
     use super::*;
-    use crate::test_utils::{in_own_process, pipe, read_byte};
+    use crate::test_utils::{in_own_process, is_cloexec, pipe, read_byte};
 
     #[test]
     fn round_trip() {
@@ -347,26 +416,30 @@ mod tests {
             let fd = filled("zoter-test", len, filling).unwrap();
 
             assert_eq!(read(fd.as_fd()).unwrap(), bytes);
-            assert!(fcntl_getfd(&fd).unwrap().contains(FdFlags::CLOEXEC));
-            let seals = SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL;
-            assert!(fcntl_get_seals(&fd).unwrap().contains(seals));
+            assert!(is_cloexec(fd.as_fd()));
+            let sealed =
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+            assert_eq!(seals(fd.as_fd()).unwrap() & sealed, sealed);
         }
     }
 
     #[test]
     fn sealed_against_changes() {
-        let fd = sealed("zoter-test", b"state").unwrap();
+        fn denied<T>(result: io::Result<T>) -> bool
+        where
+            T: std::fmt::Debug,
+        {
+            result.unwrap_err().raw_os_error() == Some(libc::EPERM)
+        }
+        let mut file = File::from(sealed("zoter-test", b"state").unwrap());
 
-        assert_eq!(write(&fd, b"x").unwrap_err(), Errno::PERM);
-        assert_eq!(pwrite(&fd, b"x", 0).unwrap_err(), Errno::PERM);
-        assert_eq!(ftruncate(&fd, 0).unwrap_err(), Errno::PERM);
-        assert_eq!(ftruncate(&fd, 1 << 20).unwrap_err(), Errno::PERM);
+        assert!(denied(file.write(b"x")));
+        assert!(denied(file.write_at(b"x", 0)));
+        assert!(denied(file.set_len(0)));
+        assert!(denied(file.set_len(1 << 20)));
         // The seals themselves are sealed.
-        assert_eq!(
-            fcntl_add_seals(&fd, SealFlags::FUTURE_WRITE).unwrap_err(),
-            Errno::PERM
-        );
-        assert_eq!(read(fd.as_fd()).unwrap(), b"state");
+        assert!(denied(add_seals(file.as_fd(), libc::F_SEAL_FUTURE_WRITE)));
+        assert_eq!(read(file.as_fd()).unwrap(), b"state");
     }
 
     #[test]
@@ -396,18 +469,18 @@ mod tests {
         let fd = sealed("zoter-test", b"state").unwrap();
         for writable in [false, true] {
             let e = Mapping::new(fd.as_fd(), isize::MAX.unsigned_abs() + 1, writable).unwrap_err();
-            assert_eq!(e.raw_os_error(), Some(Errno::OVERFLOW.raw_os_error()));
+            assert_eq!(e.raw_os_error(), Some(libc::EOVERFLOW));
         }
         let e = Mapping::new(fd.as_fd(), -1_i64, false).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(Errno::OVERFLOW.raw_os_error()));
+        assert_eq!(e.raw_os_error(), Some(libc::EOVERFLOW));
     }
 
     #[test]
     fn view_reads_other_files() {
         // A memfd that isn't sealed, as one of another process may not be.
-        let fd = memfd_create("zoter-test", MemfdFlags::CLOEXEC).unwrap();
-        assert_eq!(pwrite(&fd, b"state", 0).unwrap(), 5);
-        let view = view(fd.as_fd()).unwrap();
+        let memfd = File::from(memfd_create(c"zoter-test", libc::MFD_CLOEXEC).unwrap());
+        memfd.write_all_at(b"state", 0).unwrap();
+        let view = view(memfd.as_fd()).unwrap();
         assert!(matches!(view.0, Kind::Read(_)), "{view:?}");
         assert_eq!(&*view, b"state");
 
@@ -423,7 +496,7 @@ mod tests {
         assert!(sealed(&"a".repeat(249), b"").is_ok());
         assert_eq!(
             sealed(&"a".repeat(250), b"").unwrap_err().raw_os_error(),
-            Some(Errno::INVAL.raw_os_error())
+            Some(libc::EINVAL)
         );
     }
 
@@ -469,7 +542,7 @@ mod tests {
         reap(child.unwrap());
 
         let fd = filled.unwrap();
-        assert!(fcntl_get_seals(&fd).unwrap().contains(SealFlags::WRITE));
+        assert_ne!(seals(fd.as_fd()).unwrap() & libc::F_SEAL_WRITE, 0);
         assert_eq!(read(fd.as_fd()).unwrap(), [1; 8]);
     }
 
@@ -484,7 +557,7 @@ mod tests {
         }
 
         let fd = new("zoter-test").unwrap();
-        ftruncate(&fd, 8).unwrap();
+        truncate(fd.as_fd(), 8).unwrap();
         let (wait, release) = pipe();
         // Unlike the mapping of `Mapping::shared`, this one has no `MADV_DONTFORK`, so the child
         // inherits it.
@@ -501,13 +574,13 @@ mod tests {
         reap(child);
 
         sealed.unwrap();
-        assert!(fcntl_get_seals(&fd).unwrap().contains(SealFlags::WRITE));
+        assert_ne!(seals(fd.as_fd()).unwrap() & libc::F_SEAL_WRITE, 0);
     }
 
     /// Fork a child that waits until `release` is closed, and then exits. The child reads from
     /// `wait`, the other end of the pipe. It closes its own copy of `release` first, so it exits as
     /// soon as the test closes its copy, even if the test fails.
-    fn fork_waiting(wait: &OwnedFd, release: &OwnedFd) -> Pid {
+    fn fork_waiting(wait: &OwnedFd, release: &OwnedFd) -> libc::pid_t {
         let (wait, release) = (wait.as_raw_fd(), release.as_raw_fd());
         // SAFETY: The child calls only `close`, `read` and `_exit`. These are async-signal-safe,
         // which is all that the child of a process with several threads may call.
@@ -524,12 +597,16 @@ mod tests {
 
         assert!(pid > 0, "{}", io::Error::last_os_error());
 
-        Pid::from_raw(pid).unwrap()
+        pid
     }
 
     /// Wait for the child `pid` to exit, and check that it exited with 0.
-    fn reap(pid: Pid) {
-        let (_, status) = waitpid(Some(pid), WaitOptions::empty()).unwrap().unwrap();
-        assert_eq!(status.exit_status(), Some(0), "{status:?}");
+    fn reap(pid: libc::pid_t) {
+        let mut status = 0;
+        // SAFETY: The call writes the status of the child to `status`, and nothing else.
+        let reaped = retry_on_intr(|| cvt(unsafe { libc::waitpid(pid, &mut status, 0) }));
+        assert_eq!(reaped.unwrap(), pid);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }

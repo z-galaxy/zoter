@@ -69,8 +69,9 @@ src/
 ├── store/tests.rs # Its tests, against testing::Manager in the test process
 ├── restored.rs    # Restored and RestoredItem: what was handed over, read in place
 ├── layout.rs      # The format of the memfd: header, table of the items, records
-├── memfd.rs       # Sealed memfds, written and read in place through mappings (the unsafe code)
+├── memfd.rs       # Sealed memfds, written and read in place through mappings of memory
 ├── queue.rs       # Sockets whose queues hold any number of FDs, as one FD of the store
+├── sys.rs         # What the calls to libc share: their results as io::Results, retried on EINTR
 ├── testing.rs     # [testing feature] Manager: a fake service manager for tests; store: the
 │                  # store of a service that a test runs in its own process
 └── test_utils.rs  # What the unit tests share, such as running a test in a process of its own
