@@ -11,7 +11,7 @@ use std::{
     fs::remove_file,
     io::{self, ErrorKind},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{net::UnixDatagram, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -24,13 +24,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::io::fcntl_dupfd_cloexec;
-
 use crate::{
-    Error, Passed, Result, Store,
+    Passed, Result, Store,
     notifier::Notifier,
     passed::START,
     queue::{self, Queue},
+    sys::cvt,
 };
 
 /// A service manager for tests, which runs a service as systemd does, with the sockets of socket
@@ -163,7 +162,7 @@ impl Manager {
         let mut copies = Vec::with_capacity(count);
         for (name, fd) in passed {
             names.push(name);
-            copies.push(fcntl_dupfd_cloexec(&fd, first_free).map_err(Error::os)?);
+            copies.push(duplicate_from(fd.as_fd(), first_free)?);
         }
         let sources: Vec<RawFd> = copies.iter().map(AsRawFd::as_raw_fd).collect();
 
@@ -222,9 +221,9 @@ impl Manager {
     /// `READY=1`, and let go of those that came before it.
     ///
     /// Each notification satisfies only one wait: a second wait for `READY=1` waits for another
-    /// one. It fails with [`Error::Io`] of [`ErrorKind::TimedOut`] if none comes in time. It does
-    /// not use [`Error::TimedOut`], because that error means that the manager is late, and here the
-    /// service is late.
+    /// one. It fails with [`Error::Io`](crate::Error::Io) of [`ErrorKind::TimedOut`] if none comes
+    /// in time. It does not use [`Error::TimedOut`](crate::Error::TimedOut), because that error
+    /// means that the manager is late, and here the service is late.
     pub fn wait_for(&self, state: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.shared.state();
@@ -258,7 +257,8 @@ impl Manager {
     /// what a service stored, removed or told it just before may not show yet, as in
     /// [`stored_names`](Self::stored_names). This sends the manager a barrier of the test's own,
     /// which shows among the notifications as `BARRIER=1`, and waits for the manager to get to
-    /// it. It fails with [`Error::TimedOut`] if the manager takes longer than `timeout`.
+    /// it. It fails with [`Error::TimedOut`](crate::Error::TimedOut) if the manager takes longer
+    /// than `timeout`.
     pub fn barrier(&self, timeout: Duration) -> Result<()> {
         Notifier::new(&self.path)?.barrier(timeout)
     }
@@ -477,6 +477,15 @@ fn same_file(a: &OwnedFd, b: &OwnedFd) -> bool {
     };
 
     order == 0
+}
+
+/// A duplicate of `fd`, close-on-exec, as the lowest file descriptor that is free from `min` on.
+fn duplicate_from(fd: BorrowedFd<'_>, min: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: The call reads and writes no memory.
+    let duplicate = cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min) })?;
+
+    // SAFETY: The call opened `duplicate`, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
 /// A name that no other manager uses, of this process or another.
