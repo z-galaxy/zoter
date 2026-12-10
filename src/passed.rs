@@ -241,10 +241,8 @@ const UNKNOWN: &str = "unknown";
 mod tests {
     use std::os::fd::AsRawFd;
 
-    use rustix::io::fcntl_getfd;
-
     use super::*;
-    use crate::test_utils::{in_own_process, is_open, pipe};
+    use crate::test_utils::{in_own_process, is_cloexec, is_open, pipe};
 
     #[test]
     fn count() {
@@ -429,7 +427,7 @@ mod tests {
         let numbers: Vec<_> = passed.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
         assert_eq!(numbers, [3, 4]);
         for (_, fd) in passed.iter() {
-            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+            assert!(is_cloexec(fd));
         }
         assert_listen_variables_removed();
         // There is nothing left to take.

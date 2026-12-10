@@ -502,12 +502,10 @@ const KCMP_FILE: libc::c_long = 0;
 mod tests {
     use std::{os::fd::AsFd, process::Stdio};
 
-    use rustix::io::write;
-
     use super::*;
     use crate::{
         Error,
-        test_utils::{pipe, read_byte},
+        test_utils::{pipe, read_byte, write_byte},
     };
 
     #[test]
@@ -523,7 +521,7 @@ mod tests {
         notifier.barrier(WAIT).unwrap();
         assert_eq!(manager.stored_names(), ["a", "b"]);
         let (_, stored) = manager.stored().unwrap().remove(0);
-        write(&stored, b"x").unwrap();
+        write_byte(&stored, b'x');
         assert_eq!(read_byte(&read), b'x');
 
         notifier.remove("b").unwrap();

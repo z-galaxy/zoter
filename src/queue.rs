@@ -145,7 +145,6 @@ mod tests {
     };
 
     use rustix::{
-        io::{FdFlags, fcntl_getfd, write},
         net::{
             SendFlags, send,
             sockopt::{Timeout, set_socket_send_buffer_size, set_socket_timeout},
@@ -154,7 +153,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_utils::{in_own_process, pipe, read_byte};
+    use crate::test_utils::{in_own_process, is_cloexec, pipe, read_byte, write_byte};
 
     /// What goes into a queue comes out of it as it went, in order, with the index that it went
     /// as, the same file descriptor twice included, and close-on-exec.
@@ -188,9 +187,9 @@ mod tests {
         for (fds, reads) in pairs {
             assert_eq!(fds.len(), reads.len());
             for (fd, (read, byte)) in fds.iter().zip(reads) {
-                write(fd, &[byte]).unwrap();
+                write_byte(fd, byte);
                 assert_eq!(read_byte(read), byte);
-                assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+                assert!(is_cloexec(fd.as_fd()));
             }
         }
         // Nothing more comes.

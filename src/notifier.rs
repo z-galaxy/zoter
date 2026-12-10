@@ -237,10 +237,10 @@ pub(crate) const MAX_NAME_LEN: usize = 255;
 mod tests {
     use std::{fs::remove_file, os::fd::OwnedFd, path::PathBuf, sync::mpsc::channel, thread};
 
-    use rustix::io::write;
-
     use super::*;
-    use crate::test_utils::{in_own_process, pipe, read_byte, unique_name, unique_path};
+    use crate::test_utils::{
+        in_own_process, pipe, read_byte, unique_name, unique_path, write_byte,
+    };
 
     #[test]
     fn valid_names() {
@@ -304,8 +304,8 @@ mod tests {
             assert_eq!(state, "FDSTORE=1\nFDPOLL=0\nFDNAME=x");
             // These are the pipes that were sent, in the order they were sent.
             assert_eq!(fds.len(), 2);
-            write(&fds[0], b"a").unwrap();
-            write(&fds[1], b"b").unwrap();
+            write_byte(&fds[0], b'a');
+            write_byte(&fds[1], b'b');
             assert_eq!(read_byte(&read_a), b'a');
             assert_eq!(read_byte(&read_b), b'b');
         }

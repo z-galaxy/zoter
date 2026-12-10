@@ -8,22 +8,28 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use rustix::{
-    io::read,
-    pipe::{PipeFlags, pipe_with},
-};
-
-/// The two ends of a pipe, read first.
+/// The two ends of a pipe, read first, both close-on-exec.
 pub(crate) fn pipe() -> (OwnedFd, OwnedFd) {
-    pipe_with(PipeFlags::CLOEXEC).unwrap()
+    let (read, write) = io::pipe().unwrap();
+
+    (read.into(), write.into())
 }
 
 /// The next byte that `fd` gives.
 pub(crate) fn read_byte(fd: &OwnedFd) -> u8 {
-    let mut byte = [0];
-    assert_eq!(read(fd, &mut byte).unwrap(), 1);
+    let mut byte = 0;
+    // SAFETY: The call writes one byte at most, to `byte`, and nothing else.
+    let read = unsafe { libc::read(fd.as_raw_fd(), (&raw mut byte).cast(), 1) };
+    assert_eq!(read, 1, "{}", io::Error::last_os_error());
 
-    byte[0]
+    byte
+}
+
+/// Write `byte` to `fd`.
+pub(crate) fn write_byte(fd: &OwnedFd, byte: u8) {
+    // SAFETY: The call reads one byte, from `byte`, and writes no memory.
+    let written = unsafe { libc::write(fd.as_raw_fd(), (&raw const byte).cast(), 1) };
+    assert_eq!(written, 1, "{}", io::Error::last_os_error());
 }
 
 /// Whether `fd` closes on exec.
