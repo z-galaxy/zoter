@@ -1,8 +1,8 @@
 //! The limit of open file descriptors of the process: [`raise_fd_limit`].
 
-use rustix::process::{Resource, getrlimit, setrlimit};
+use std::io;
 
-use crate::{Error, Result};
+use crate::{Result, sys::cvt};
 
 /// Raise the soft limit of the file descriptors that the process may have open to the hard limit,
 /// and give the soft limit that it has then, `None` for none.
@@ -17,18 +17,43 @@ use crate::{Error, Result};
 /// `select(2)` can't wait on those from 1024 on, so the limit is for those that wait with epoll or
 /// `poll(2)`, as the async runtimes of Rust do.
 pub fn raise_fd_limit() -> Result<Option<u64>> {
-    let mut limit = getrlimit(Resource::Nofile);
-    // `None` is no limit.
-    let Some(current) = limit.current else {
+    let mut limit = fd_limit()?;
+    let Some(current) = finite(limit.rlim_cur) else {
         return Ok(None);
     };
-    if limit.maximum.is_some_and(|maximum| maximum <= current) {
+    if finite(limit.rlim_max).is_some_and(|maximum| maximum <= current) {
         return Ok(Some(current));
     }
-    limit.current = limit.maximum;
-    setrlimit(Resource::Nofile, limit).map_err(Error::os)?;
+    limit.rlim_cur = limit.rlim_max;
+    set_fd_limit(&limit)?;
 
-    Ok(limit.current)
+    Ok(finite(limit.rlim_cur))
+}
+
+/// The limits of the file descriptors that the process may have open, the soft one and the hard
+/// one.
+pub(crate) fn fd_limit() -> io::Result<libc::rlimit64> {
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: The call writes an `rlimit64`, to `limit`, and nothing else.
+    cvt(unsafe { libc::getrlimit64(libc::RLIMIT_NOFILE, &mut limit) })?;
+
+    Ok(limit)
+}
+
+/// Set the limits of the file descriptors that the process may have open to `limit`.
+pub(crate) fn set_fd_limit(limit: &libc::rlimit64) -> io::Result<()> {
+    // SAFETY: The call reads an `rlimit64`, from `limit`, and writes no memory.
+    cvt(unsafe { libc::setrlimit64(libc::RLIMIT_NOFILE, limit) })?;
+
+    Ok(())
+}
+
+/// `limit`, a limit of [`fd_limit`], `None` where it is no limit.
+fn finite(limit: libc::rlim64_t) -> Option<u64> {
+    (limit != libc::RLIM64_INFINITY).then_some(limit)
 }
 
 #[cfg(test)]
@@ -44,18 +69,18 @@ mod tests {
         ) {
             return;
         }
-        let mut limit = getrlimit(Resource::Nofile);
-        let Some(maximum) = limit.maximum else {
-            // Nothing limits the file descriptors.
-            assert_eq!(raise_fd_limit().unwrap(), limit.current);
+        let mut limit = fd_limit().unwrap();
+        let Some(maximum) = finite(limit.rlim_max) else {
+            // Nothing limits the file descriptors, once the soft limit is raised.
+            assert_eq!(raise_fd_limit().unwrap(), None);
 
             return;
         };
-        limit.current = Some(maximum.min(64));
-        setrlimit(Resource::Nofile, limit).unwrap();
+        limit.rlim_cur = maximum.min(64);
+        set_fd_limit(&limit).unwrap();
 
         assert_eq!(raise_fd_limit().unwrap(), Some(maximum));
-        assert_eq!(getrlimit(Resource::Nofile).current, Some(maximum));
+        assert_eq!(fd_limit().unwrap().rlim_cur, maximum);
         // There is nothing more to raise.
         assert_eq!(raise_fd_limit().unwrap(), Some(maximum));
     }

@@ -4,10 +4,9 @@ use std::{
     os::fd::{AsFd, OwnedFd},
 };
 
-use rustix::process::{Resource, getrlimit, setrlimit};
-
 use super::*;
 use crate::{
+    limit::{fd_limit, set_fd_limit},
     test_utils::{in_own_process, pipe, read_byte, write_byte},
     testing::{self, Manager},
 };
@@ -236,9 +235,9 @@ fn take_over_over_the_fd_limit() {
     // Room for a few file descriptors more than are open, which the manager adds to as it closes
     // what it removes from its store, and far fewer than the hand-over has.
     let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
-    let mut limit = getrlimit(Resource::Nofile);
-    limit.current = Some(open + 2);
-    setrlimit(Resource::Nofile, limit).unwrap();
+    let mut limit = fd_limit().unwrap();
+    limit.rlim_cur = open + 2;
+    set_fd_limit(&limit).unwrap();
 
     let error = store.take_over(&mut passed).unwrap_err();
     assert!(

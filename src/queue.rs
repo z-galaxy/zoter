@@ -144,16 +144,16 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use rustix::{
-        net::{
-            SendFlags, send,
-            sockopt::{Timeout, set_socket_send_buffer_size, set_socket_timeout},
-        },
-        process::{Resource, getrlimit, setrlimit},
+    use rustix::net::{
+        SendFlags, send,
+        sockopt::{Timeout, set_socket_send_buffer_size, set_socket_timeout},
     };
 
     use super::*;
-    use crate::test_utils::{in_own_process, is_cloexec, pipe, read_byte, write_byte};
+    use crate::{
+        limit::{fd_limit, set_fd_limit},
+        test_utils::{in_own_process, is_cloexec, pipe, read_byte, write_byte},
+    };
 
     /// What goes into a queue comes out of it as it went, in order, with the index that it went
     /// as, the same file descriptor twice included, and close-on-exec.
@@ -334,9 +334,9 @@ mod tests {
         let socket = queue.into_socket();
         // Room for 2 file descriptors more than are open, or 3 once the directory closes.
         let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
-        let mut limit = getrlimit(Resource::Nofile);
-        limit.current = Some(open + 2);
-        setrlimit(Resource::Nofile, limit).unwrap();
+        let mut limit = fd_limit().unwrap();
+        limit.rlim_cur = open + 2;
+        set_fd_limit(&limit).unwrap();
 
         let mut taken = Vec::new();
         take(socket.as_fd(), |index, fds, complete| {

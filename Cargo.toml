@@ -40,14 +40,12 @@ tracing = ["dep:tracing"]
 testing = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# `net` is for the sockets of the queues, `pipe` and `event` for the barrier, and `process` for the
-# limit of open file descriptors. `std` makes rustix share the types of std with its callers
-# (`OwnedFd`, `io::Error`).
+# `net` is for the sockets of the queues, and `pipe` and `event` for the barrier. `std` makes rustix
+# share the types of std with its callers (`OwnedFd`, `io::Error`).
 rustix = { version = "1.1.6", default-features = false, features = [
     "event",
     "net",
     "pipe",
-    "process",
     "std",
 ] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
