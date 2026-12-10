@@ -18,8 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::io::Errno;
-
 use crate::{
     Error, Result,
     sys::{cvt, retry_on_intr},
@@ -192,7 +190,7 @@ impl Notifier {
     /// and no message is sent.
     fn notify_with_fds(&self, state: &str, fds: &[BorrowedFd<'_>]) -> Result<()> {
         if fds.len() > MAX_FDS {
-            return Err(Error::os(Errno::TOOBIG));
+            return Err(Error::os(libc::E2BIG));
         }
 
         let state = [IoSlice::new(state.as_bytes())];
@@ -206,7 +204,7 @@ impl Notifier {
 /// room for the NUL after a path, as `sd_notify(3)` has it, or before an abstract name.
 fn check_address_len(name: &[u8]) -> Result<()> {
     if name.len() > MAX_ADDRESS_LEN {
-        return Err(Error::os(Errno::NAMETOOLONG));
+        return Err(Error::os(libc::ENAMETOOLONG));
     }
 
     Ok(())
@@ -369,7 +367,7 @@ mod tests {
             let error = notifier
                 .notify_with_fds("READY=1", &[fd; MAX_FDS + 1])
                 .unwrap_err();
-            assert_eq!(os_error(error), Errno::TOOBIG);
+            assert_eq!(os_error(error), libc::E2BIG);
             // The manager gets nothing of it: the next message is this one.
             notifier.notify("STATUS=Next").unwrap();
             assert_eq!(manager.receive().0, "STATUS=Next");
@@ -381,9 +379,9 @@ mod tests {
         let notifier = Notifier::new(unique_path()).unwrap();
 
         let error = notifier.notify("READY=1").unwrap_err();
-        assert_eq!(os_error(error), Errno::NOENT);
+        assert_eq!(os_error(error), libc::ENOENT);
         let error = notifier.barrier(Duration::from_secs(1)).unwrap_err();
-        assert_eq!(os_error(error), Errno::NOENT);
+        assert_eq!(os_error(error), libc::ENOENT);
     }
 
     #[test]
@@ -422,7 +420,7 @@ mod tests {
             format!("@{}", "a".repeat(108)),
         ] {
             let error = Notifier::new(&address).unwrap_err();
-            assert_eq!(os_error(error), Errno::NAMETOOLONG, "{address:?}");
+            assert_eq!(os_error(error), libc::ENAMETOOLONG, "{address:?}");
         }
     }
 
@@ -492,13 +490,13 @@ mod tests {
         }
     }
 
-    /// The system error that `error` wraps.
-    fn os_error(error: Error) -> Errno {
+    /// The number of the system error that `error` wraps.
+    fn os_error(error: Error) -> i32 {
         let Error::Io(error) = error else {
             panic!("{error:?} isn't an error of the system");
         };
 
-        Errno::from_io_error(&error).unwrap_or_else(|| panic!("{error:?}"))
+        error.raw_os_error().unwrap_or_else(|| panic!("{error:?}"))
     }
 
     /// A manager at a socket file, and another at an abstract socket, with a notifier for each.

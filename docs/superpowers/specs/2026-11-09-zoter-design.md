@@ -465,9 +465,9 @@ For a service that runs in the test process, `testing::store` gives the store th
 restarts with it. They build the crate as a dependency, as its own integration test and benchmark
 do, where `cfg(test)` is off: hence a feature.
 
-It needs `libc`, which rustix doesn't replace there: `dup2` onto FDs that the child doesn't own yet,
-and `kcmp(2)`, to tell FDs of one open file description apart as systemd does. Both are optional
-dependencies of the feature.
+It calls `dup2` onto FDs that the child doesn't own yet, and `kcmp(2)`, to tell FDs of one open
+file description apart as systemd does, through `libc`, as the crate makes all the system calls that
+std and zocket don't make.
 
 ## Platform, MSRV, dependencies
 
@@ -475,8 +475,8 @@ dependencies of the feature.
   `[target.'cfg(target_os = "linux")'.dependencies]`. zlink-core, which builds for `no_std`,
   depends on it in its `std` layer only.
 - Edition 2024, MSRV 1.88, which zlink has (busd and zbus have 1.89).
-- `rustix` (`event`, `fs`, `io`, `mm`, `net`, `pipe`, `process`, `std`), as busd has it, on Linux;
-  `tracing` (optional, default); `libc` (optional, `testing`).
+- `libc`, for the system calls that std and zocket don't make, and `zocket`, which passes FDs over
+  sockets, on Linux; `tracing` (optional, default).
 - License: MIT, as the other z-galaxy crates.
 
 ## The other crates

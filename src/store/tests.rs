@@ -241,7 +241,7 @@ fn take_over_over_the_fd_limit() {
 
     let error = store.take_over(&mut passed).unwrap_err();
     assert!(
-        matches!(&error, Error::Io(e) if e.raw_os_error() == Some(Errno::MFILE.raw_os_error())),
+        matches!(&error, Error::Io(e) if e.raw_os_error() == Some(libc::EMFILE)),
         "{error:?}"
     );
 }

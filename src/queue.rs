@@ -7,7 +7,6 @@ use std::{
 };
 
 use libc::c_int;
-use rustix::io::Errno;
 
 use crate::{
     Error, Result,
@@ -61,7 +60,7 @@ impl Queue {
     /// [`MAX_FDS`] file descriptors, and pushes none of them then.
     pub(crate) fn push(&self, index: u64, fds: &[BorrowedFd<'_>]) -> io::Result<bool> {
         if fds.len() > MAX_FDS {
-            return Err(Errno::TOOBIG.into());
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
 
         let index = index.to_le_bytes();
@@ -248,7 +247,7 @@ mod tests {
         let (_read, write) = pipe();
 
         let error = queue.push(0, &[write.as_fd(); MAX_FDS + 1]).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::TOOBIG.raw_os_error()));
+        assert_eq!(error.raw_os_error(), Some(libc::E2BIG));
         assert!(queue.push(1, &[write.as_fd(); MAX_FDS]).unwrap());
         let socket = queue.into_socket();
 

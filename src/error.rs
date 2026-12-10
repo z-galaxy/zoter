@@ -2,7 +2,7 @@
 
 use std::{fmt, io};
 
-use rustix::io::Errno;
+use libc::c_int;
 
 use crate::store::MIN_STORE;
 
@@ -121,9 +121,9 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    /// The error of a system call that failed with `errno`.
-    pub(crate) fn os(errno: Errno) -> Self {
-        Self::Io(errno.into())
+    /// The error of a system call that failed with `errno`, such as `libc::EMFILE`.
+    pub(crate) fn os(errno: c_int) -> Self {
+        Self::Io(io::Error::from_raw_os_error(errno))
     }
 }
 
@@ -264,8 +264,8 @@ mod tests {
             assert_eq!(io_error.to_string(), message);
         }
 
-        let io_error = io::Error::from(Error::os(Errno::MFILE));
-        assert_eq!(io_error.raw_os_error(), Some(Errno::MFILE.raw_os_error()));
+        let io_error = io::Error::from(Error::os(libc::EMFILE));
+        assert_eq!(io_error.raw_os_error(), Some(libc::EMFILE));
         assert!(io_error.get_ref().is_none());
     }
 

@@ -9,8 +9,6 @@ use std::{
     time::Duration,
 };
 
-use rustix::io::Errno;
-
 use crate::{
     Error, Passed, Restored, Result, Save,
     layout::{self, Entry, Layout},
@@ -492,7 +490,7 @@ fn take_queued(queues: Vec<OwnedFd>) -> Result<HashMap<u64, OwnedFd>> {
              too many open: raise the hard limit of `LimitNOFILE=` of the service."
         );
 
-        return Err(Error::os(Errno::MFILE));
+        return Err(Error::os(libc::EMFILE));
     }
 
     Ok(fds)
