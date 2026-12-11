@@ -7,9 +7,7 @@ use std::{
     str::FromStr,
 };
 
-use rustix::io::{FdFlags, fcntl_setfd};
-
-use crate::{Error, Result};
+use crate::{Error, Result, sys::cvt};
 
 /// The file descriptors that the service manager passed to this process, with their names.
 ///
@@ -186,10 +184,9 @@ fn take_fds(count: usize) -> Result<Vec<OwnedFd>> {
     (START..)
         .take(count)
         .map(|fd| -> Result<OwnedFd> {
-            // SAFETY: It's only borrowed for the call below, which fails with `EBADF` if it isn't
-            // open, and does nothing else to it.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            fcntl_setfd(borrowed, FdFlags::CLOEXEC).map_err(Error::os)?;
+            // SAFETY: The call fails with `EBADF` if `fd` isn't open, and does nothing else to it
+            // but make it close-on-exec. It reads and writes no memory.
+            cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
             // SAFETY: It's open, as the call above shows, and systemd passed it to this process, as
             // `$LISTEN_PID` says. Nothing else owns it, as the caller of `Passed::from_env` sees
             // to, and nothing takes it after this does, as the variables that tell of it are gone.
@@ -241,10 +238,8 @@ const UNKNOWN: &str = "unknown";
 mod tests {
     use std::os::fd::AsRawFd;
 
-    use rustix::io::fcntl_getfd;
-
     use super::*;
-    use crate::test_utils::{in_own_process, is_open, pipe};
+    use crate::test_utils::{in_own_process, is_cloexec, is_open, pipe};
 
     #[test]
     fn count() {
@@ -429,7 +424,7 @@ mod tests {
         let numbers: Vec<_> = passed.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
         assert_eq!(numbers, [3, 4]);
         for (_, fd) in passed.iter() {
-            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+            assert!(is_cloexec(fd));
         }
         assert_listen_variables_removed();
         // There is nothing left to take.
@@ -489,10 +484,7 @@ mod tests {
         let Error::Io(error) = error else {
             panic!("{error:?}");
         };
-        assert_eq!(
-            error.raw_os_error(),
-            Some(rustix::io::Errno::BADF.raw_os_error())
-        );
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
         assert!(!is_open(3) && !is_open(4));
         assert_listen_variables_removed();
     }

@@ -4,25 +4,24 @@
 use std::{
     env,
     ffi::OsStr,
-    io::IoSlice,
+    io::{self, IoSlice},
+    mem,
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd},
         linux::net::SocketAddrExt,
         unix::{
             ffi::OsStrExt,
             net::{SocketAddr, UnixDatagram},
         },
     },
+    ptr,
     time::{Duration, Instant},
 };
 
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    io::{Errno, retry_on_intr},
-    pipe::{PipeFlags, pipe_with},
+use crate::{
+    Error, Result,
+    sys::{cvt, retry_on_intr},
 };
-
-use crate::{Error, Result};
 
 /// The notification socket of the service manager, `$NOTIFY_SOCKET`, as `sd_notify(3)` has it.
 ///
@@ -158,15 +157,26 @@ impl Notifier {
         // The manager has the only other copy of the write end once this sends it, and closes it
         // once it gets to the message, which hangs up the read end.
         let read = {
-            let (read, write) = pipe_with(PipeFlags::CLOEXEC).map_err(Error::os)?;
+            let (read, write) = io::pipe()?;
             self.notify_with_fds("BARRIER=1", &[write.as_fd()])?;
 
             read
         };
 
-        // A hang-up is reported whether `poll` is asked for it or not.
-        let mut fds = [PollFd::new(&read, PollFlags::empty())];
-        match retry_on_intr(|| poll(&mut fds, remaining(deadline).as_ref())).map_err(Error::os)? {
+        // A hang-up is reported whether `ppoll` is asked for it or not.
+        let mut fd = libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        let ready = retry_on_intr(|| {
+            let timeout = remaining(deadline);
+            let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
+            // SAFETY: The call reads the `pollfd` of `fd` and the `timespec` of `timeout`, if there
+            // is one, and writes the `revents` of `fd`, and nothing else.
+            cvt(unsafe { libc::ppoll(&mut fd, 1, timeout, ptr::null()) })
+        })?;
+        match ready {
             0 => Err(Error::TimedOut),
             _ => Ok(()),
         }
@@ -180,7 +190,7 @@ impl Notifier {
     /// and no message is sent.
     fn notify_with_fds(&self, state: &str, fds: &[BorrowedFd<'_>]) -> Result<()> {
         if fds.len() > MAX_FDS {
-            return Err(Error::os(Errno::TOOBIG));
+            return Err(Error::os(libc::E2BIG));
         }
 
         let state = [IoSlice::new(state.as_bytes())];
@@ -194,7 +204,7 @@ impl Notifier {
 /// room for the NUL after a path, as `sd_notify(3)` has it, or before an abstract name.
 fn check_address_len(name: &[u8]) -> Result<()> {
     if name.len() > MAX_ADDRESS_LEN {
-        return Err(Error::os(Errno::NAMETOOLONG));
+        return Err(Error::os(libc::ENAMETOOLONG));
     }
 
     Ok(())
@@ -215,12 +225,17 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// How long `poll` is to wait until `deadline`: not at all once it has passed, and for ever if
-/// there is none, or if what is left is too long for a `Timespec`.
-fn remaining(deadline: Option<Instant>) -> Option<Timespec> {
+/// How long `ppoll` is to wait until `deadline`: not at all once it has passed, and for ever if
+/// there is none, or if what is left is too long for a `timespec`.
+fn remaining(deadline: Option<Instant>) -> Option<libc::timespec> {
     let left = deadline?.saturating_duration_since(Instant::now());
+    // SAFETY: A `timespec` is integers, and padding on some targets, for which zeros are valid.
+    let mut timespec: libc::timespec = unsafe { mem::zeroed() };
+    timespec.tv_sec = left.as_secs().try_into().ok()?;
+    // Fewer than a billion, which the `tv_nsec` of every target holds.
+    timespec.tv_nsec = left.subsec_nanos() as _;
 
-    Timespec::try_from(left).ok()
+    Some(timespec)
 }
 
 /// How many file descriptors fit in a message: `SCM_MAX_FD` of Linux, as unix(7) tells.
@@ -237,10 +252,10 @@ pub(crate) const MAX_NAME_LEN: usize = 255;
 mod tests {
     use std::{fs::remove_file, os::fd::OwnedFd, path::PathBuf, sync::mpsc::channel, thread};
 
-    use rustix::io::write;
-
     use super::*;
-    use crate::test_utils::{in_own_process, pipe, read_byte, unique_name, unique_path};
+    use crate::test_utils::{
+        in_own_process, pipe, read_byte, unique_name, unique_path, write_byte,
+    };
 
     #[test]
     fn valid_names() {
@@ -304,8 +319,8 @@ mod tests {
             assert_eq!(state, "FDSTORE=1\nFDPOLL=0\nFDNAME=x");
             // These are the pipes that were sent, in the order they were sent.
             assert_eq!(fds.len(), 2);
-            write(&fds[0], b"a").unwrap();
-            write(&fds[1], b"b").unwrap();
+            write_byte(&fds[0], b'a');
+            write_byte(&fds[1], b'b');
             assert_eq!(read_byte(&read_a), b'a');
             assert_eq!(read_byte(&read_b), b'b');
         }
@@ -352,7 +367,7 @@ mod tests {
             let error = notifier
                 .notify_with_fds("READY=1", &[fd; MAX_FDS + 1])
                 .unwrap_err();
-            assert_eq!(os_error(error), Errno::TOOBIG);
+            assert_eq!(os_error(error), libc::E2BIG);
             // The manager gets nothing of it: the next message is this one.
             notifier.notify("STATUS=Next").unwrap();
             assert_eq!(manager.receive().0, "STATUS=Next");
@@ -364,9 +379,9 @@ mod tests {
         let notifier = Notifier::new(unique_path()).unwrap();
 
         let error = notifier.notify("READY=1").unwrap_err();
-        assert_eq!(os_error(error), Errno::NOENT);
+        assert_eq!(os_error(error), libc::ENOENT);
         let error = notifier.barrier(Duration::from_secs(1)).unwrap_err();
-        assert_eq!(os_error(error), Errno::NOENT);
+        assert_eq!(os_error(error), libc::ENOENT);
     }
 
     #[test]
@@ -405,7 +420,7 @@ mod tests {
             format!("@{}", "a".repeat(108)),
         ] {
             let error = Notifier::new(&address).unwrap_err();
-            assert_eq!(os_error(error), Errno::NAMETOOLONG, "{address:?}");
+            assert_eq!(os_error(error), libc::ENAMETOOLONG, "{address:?}");
         }
     }
 
@@ -475,13 +490,13 @@ mod tests {
         }
     }
 
-    /// The system error that `error` wraps.
-    fn os_error(error: Error) -> Errno {
+    /// The number of the system error that `error` wraps.
+    fn os_error(error: Error) -> i32 {
         let Error::Io(error) = error else {
             panic!("{error:?} isn't an error of the system");
         };
 
-        Errno::from_io_error(&error).unwrap_or_else(|| panic!("{error:?}"))
+        error.raw_os_error().unwrap_or_else(|| panic!("{error:?}"))
     }
 
     /// A manager at a socket file, and another at an abstract socket, with a notifier for each.

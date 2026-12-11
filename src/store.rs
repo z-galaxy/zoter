@@ -9,11 +9,6 @@ use std::{
     time::Duration,
 };
 
-use rustix::{
-    io::{Errno, fcntl_dupfd_cloexec},
-    pipe::{PipeFlags, pipe_with},
-};
-
 use crate::{
     Error, Passed, Restored, Result, Save,
     layout::{self, Entry, Layout},
@@ -408,11 +403,11 @@ struct Reserve {
 impl Reserve {
     /// Three file descriptors to spare: the ends of a pipe, and a duplicate of one of them.
     fn new() -> io::Result<Self> {
-        let (read, write) = pipe_with(PipeFlags::CLOEXEC)?;
-        let duplicate = fcntl_dupfd_cloexec(&read, 0)?;
+        let (read, write) = io::pipe()?;
+        let duplicate = read.try_clone()?;
 
         Ok(Self {
-            _storing: [read, write, duplicate],
+            _storing: [read.into(), write.into(), duplicate.into()],
         })
     }
 }
@@ -495,7 +490,7 @@ fn take_queued(queues: Vec<OwnedFd>) -> Result<HashMap<u64, OwnedFd>> {
              too many open: raise the hard limit of `LimitNOFILE=` of the service."
         );
 
-        return Err(Error::os(Errno::MFILE));
+        return Err(Error::os(libc::EMFILE));
     }
 
     Ok(fds)

@@ -1,29 +1,44 @@
 //! What the unit tests share.
 
 use std::{
-    env,
-    os::fd::{OwnedFd, RawFd},
+    env, io,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::{self, Command},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use rustix::{
-    io::read,
-    pipe::{PipeFlags, pipe_with},
-};
-
-/// The two ends of a pipe, read first.
+/// The two ends of a pipe, read first, both close-on-exec.
 pub(crate) fn pipe() -> (OwnedFd, OwnedFd) {
-    pipe_with(PipeFlags::CLOEXEC).unwrap()
+    let (read, write) = io::pipe().unwrap();
+
+    (read.into(), write.into())
 }
 
 /// The next byte that `fd` gives.
 pub(crate) fn read_byte(fd: &OwnedFd) -> u8 {
-    let mut byte = [0];
-    assert_eq!(read(fd, &mut byte).unwrap(), 1);
+    let mut byte = 0;
+    // SAFETY: The call writes one byte at most, to `byte`, and nothing else.
+    let read = unsafe { libc::read(fd.as_raw_fd(), (&raw mut byte).cast(), 1) };
+    assert_eq!(read, 1, "{}", io::Error::last_os_error());
 
-    byte[0]
+    byte
+}
+
+/// Write `byte` to `fd`.
+pub(crate) fn write_byte(fd: &OwnedFd, byte: u8) {
+    // SAFETY: The call reads one byte, from `byte`, and writes no memory.
+    let written = unsafe { libc::write(fd.as_raw_fd(), (&raw const byte).cast(), 1) };
+    assert_eq!(written, 1, "{}", io::Error::last_os_error());
+}
+
+/// Whether `fd` closes on exec.
+pub(crate) fn is_cloexec(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: The call reads and writes no memory.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0, "{}", io::Error::last_os_error());
+
+    flags & libc::FD_CLOEXEC != 0
 }
 
 /// A name that no other test, or run of the tests, uses.

@@ -3,15 +3,16 @@
 
 use std::{
     io::{self, IoSlice},
-    os::fd::{BorrowedFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
 
-use rustix::{
-    io::{Errno, ioctl_fionbio},
-    net::{AddressFamily, SocketFlags, SocketType, socketpair},
-};
+use libc::c_int;
 
-use crate::{Error, Result, notifier::MAX_FDS};
+use crate::{
+    Error, Result,
+    notifier::MAX_FDS,
+    sys::{cvt, retry_on_intr},
+};
 
 /// A unix socket that holds file descriptors in its queue, and so takes any number of them through
 /// the store as one: [`push`](Self::push) them into it, store the socket that
@@ -45,12 +46,7 @@ impl Queue {
         // A socket of sequenced packets keeps the datagrams apart, and in order, and tells that the
         // queue ended once the end that they were pushed into is closed. It doesn't block, so that
         // a push to a full queue fails, rather than wait for room that never comes.
-        let (sending, queue) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
+        let (sending, queue) = socketpair(libc::SOCK_NONBLOCK)?;
 
         Ok(Self { sending, queue })
     }
@@ -64,7 +60,7 @@ impl Queue {
     /// [`MAX_FDS`] file descriptors, and pushes none of them then.
     pub(crate) fn push(&self, index: u64, fds: &[BorrowedFd<'_>]) -> io::Result<bool> {
         if fds.len() > MAX_FDS {
-            return Err(Errno::TOOBIG.into());
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
 
         let index = index.to_le_bytes();
@@ -104,7 +100,7 @@ where
     // The end that the file descriptors were pushed into may be open still, somewhere, so a read
     // past the last datagram would wait for one that never comes, on a queue that blocks, as those
     // of zoter 0.2 and before do.
-    ioctl_fionbio(socket, true).map_err(Error::os)?;
+    set_nonblocking(socket)?;
     loop {
         let mut index = [0; INDEX_LEN];
         let received = match retry_on_intr(|| zocket::recvmsg(socket, &mut index)) {
@@ -133,17 +129,25 @@ where
     }
 }
 
-/// Call `f` again for as long as a signal interrupts it.
-fn retry_on_intr<T, F>(mut f: F) -> io::Result<T>
-where
-    F: FnMut() -> io::Result<T>,
-{
-    loop {
-        match f() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            result => return result,
-        }
-    }
+/// Two connected unix sockets of sequenced packets, close-on-exec, made with the `SOCK_*` flags
+/// `flags` as well.
+fn socketpair(flags: c_int) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | flags;
+    // SAFETY: The call writes two file descriptors, to `fds`, and nothing else.
+    cvt(unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) })?;
+
+    // SAFETY: The call opened both, and nothing else owns them.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Make the socket `fd` non-blocking.
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let nonblocking: c_int = 1;
+    // SAFETY: The call reads an `int`, from `nonblocking`, and writes no memory.
+    cvt(unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONBIO, &raw const nonblocking) })?;
+
+    Ok(())
 }
 
 /// How long the index is that a [`Queue`] pushes with each datagram, ahead of its file
@@ -157,17 +161,11 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use rustix::{
-        io::{FdFlags, fcntl_getfd, write},
-        net::{
-            SendFlags, send,
-            sockopt::{Timeout, set_socket_send_buffer_size, set_socket_timeout},
-        },
-        process::{Resource, getrlimit, setrlimit},
-    };
-
     use super::*;
-    use crate::test_utils::{in_own_process, pipe, read_byte};
+    use crate::{
+        limit::{fd_limit, set_fd_limit},
+        test_utils::{in_own_process, is_cloexec, pipe, read_byte, write_byte},
+    };
 
     /// What goes into a queue comes out of it as it went, in order, with the index that it went
     /// as, the same file descriptor twice included, and close-on-exec.
@@ -201,9 +199,9 @@ mod tests {
         for (fds, reads) in pairs {
             assert_eq!(fds.len(), reads.len());
             for (fd, (read, byte)) in fds.iter().zip(reads) {
-                write(fd, &[byte]).unwrap();
+                write_byte(fd, byte);
                 assert_eq!(read_byte(read), byte);
-                assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+                assert!(is_cloexec(fd.as_fd()));
             }
         }
         // Nothing more comes.
@@ -217,7 +215,7 @@ mod tests {
     fn fills_up() {
         let queue = Queue::new().unwrap();
         // The kernel gives it the smallest buffer that it gives any, of a few kilobytes.
-        set_socket_send_buffer_size(&queue.sending, 1).unwrap();
+        set_option(&queue.sending, libc::SO_SNDBUF, 1 as c_int);
         let (_read, write) = pipe();
 
         let mut pushed = 0;
@@ -249,7 +247,7 @@ mod tests {
         let (_read, write) = pipe();
 
         let error = queue.push(0, &[write.as_fd(); MAX_FDS + 1]).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::TOOBIG.raw_os_error()));
+        assert_eq!(error.raw_os_error(), Some(libc::E2BIG));
         assert!(queue.push(1, &[write.as_fd(); MAX_FDS]).unwrap());
         let socket = queue.into_socket();
 
@@ -281,16 +279,14 @@ mod tests {
     /// all the same, while the end that the file descriptors were pushed into is open still.
     #[test]
     fn blocking_and_open_still() {
-        let (sending, queue) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
+        let (sending, queue) = socketpair(0).unwrap();
         // A read past the last datagram ends with the timeout, rather than wait for ever, if the
         // queue still blocks.
-        set_socket_timeout(&queue, Timeout::Recv, Some(Duration::from_secs(10))).unwrap();
+        let timeout = libc::timeval {
+            tv_sec: 10,
+            tv_usec: 0,
+        };
+        set_option(&queue, libc::SO_RCVTIMEO, timeout);
         let queue = Queue { sending, queue };
         let (_read, write) = pipe();
         assert!(queue.push(3, &[write.as_fd()]).unwrap());
@@ -313,17 +309,9 @@ mod tests {
     #[test]
     fn other_datagrams_are_refused() {
         for datagram in [&b"an index and more"[..], b"short"] {
-            let (sending, socket) = socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                send(&sending, datagram, SendFlags::empty()).unwrap(),
-                datagram.len()
-            );
+            let (sending, socket) = socketpair(0).unwrap();
+            let sent = zocket::sendmsg(&sending, &[IoSlice::new(datagram)], &[]).unwrap();
+            assert_eq!(sent, datagram.len());
 
             let error = take(socket.as_fd(), |index, _, _| panic!("{index} came")).unwrap_err();
             assert!(
@@ -348,9 +336,9 @@ mod tests {
         let socket = queue.into_socket();
         // Room for 2 file descriptors more than are open, or 3 once the directory closes.
         let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
-        let mut limit = getrlimit(Resource::Nofile);
-        limit.current = Some(open + 2);
-        setrlimit(Resource::Nofile, limit).unwrap();
+        let mut limit = fd_limit().unwrap();
+        limit.rlim_cur = open + 2;
+        set_fd_limit(&limit).unwrap();
 
         let mut taken = Vec::new();
         take(socket.as_fd(), |index, fds, complete| {
@@ -361,5 +349,21 @@ mod tests {
             panic!("{taken:?} came");
         };
         assert!(0 < came && came < 8, "{came} came");
+    }
+
+    /// Set the option `option` of the socket level of `socket` to `value`.
+    fn set_option<T>(socket: &OwnedFd, option: c_int, value: T) {
+        let len = libc::socklen_t::try_from(size_of::<T>()).unwrap();
+        // SAFETY: The call reads `len` bytes, the `T` of `value`, and writes no memory.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const value).cast(),
+                len,
+            )
+        };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
     }
 }

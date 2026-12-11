@@ -4,14 +4,10 @@ use std::{
     os::fd::{AsFd, OwnedFd},
 };
 
-use rustix::{
-    io::{read, write},
-    process::{Resource, getrlimit, setrlimit},
-};
-
 use super::*;
 use crate::{
-    test_utils::{in_own_process, pipe, read_byte},
+    limit::{fd_limit, set_fd_limit},
+    test_utils::{in_own_process, pipe, read_byte, write_byte},
     testing::{self, Manager},
 };
 
@@ -47,7 +43,7 @@ fn round_trip() {
 
     assert_eq!(restored.state(), b"state");
     let [fd] = <[OwnedFd; 1]>::try_from(restored.take_state_fds()).unwrap();
-    write(&fd, b"b").unwrap();
+    write_byte(&fd, b'b');
     assert_eq!(read_byte(&read_b), b'b');
     assert!(restored.take_state_fds().is_empty());
     let mut items = restored.take_items();
@@ -57,7 +53,7 @@ fn round_trip() {
     let item = items.next().unwrap();
     assert_eq!(item.id, 2);
     let fd = item.restore::<OwnedFd>().unwrap();
-    write(&fd, b"a").unwrap();
+    write_byte(&fd, b'a');
     assert_eq!(read_byte(&read_a), b'a');
     let item = items.next().unwrap();
     assert_eq!(
@@ -69,7 +65,7 @@ fn round_trip() {
     // Each of the two goes as it is, rather than once, as the store would keep it.
     assert_eq!(item.fds.len(), 2);
     for fd in &item.fds {
-        write(fd, b"t").unwrap();
+        write_byte(fd, b't');
         assert_eq!(read_byte(&read_a), b't');
     }
     assert!(items.next().is_none());
@@ -239,13 +235,13 @@ fn take_over_over_the_fd_limit() {
     // Room for a few file descriptors more than are open, which the manager adds to as it closes
     // what it removes from its store, and far fewer than the hand-over has.
     let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
-    let mut limit = getrlimit(Resource::Nofile);
-    limit.current = Some(open + 2);
-    setrlimit(Resource::Nofile, limit).unwrap();
+    let mut limit = fd_limit().unwrap();
+    limit.rlim_cur = open + 2;
+    set_fd_limit(&limit).unwrap();
 
     let error = store.take_over(&mut passed).unwrap_err();
     assert!(
-        matches!(&error, Error::Io(e) if e.raw_os_error() == Some(Errno::MFILE.raw_os_error())),
+        matches!(&error, Error::Io(e) if e.raw_os_error() == Some(libc::EMFILE)),
         "{error:?}"
     );
 }
@@ -360,11 +356,9 @@ fn queued_fds_come_back_by_their_index() {
     // What goes into each file descriptor comes out of the pipe that it was queued of.
     for (index, pipe) in [(0, 0), (1, 1), (2, 2), (3, 0)] {
         let fd = taken.remove(&index).unwrap();
-        let byte = [index as u8];
-        assert_eq!(write(&fd, &byte).unwrap(), 1);
-        let mut read_byte = [0];
-        assert_eq!(read(&pipes[pipe].0, &mut read_byte).unwrap(), 1);
-        assert_eq!(read_byte, byte);
+        let byte = index as u8;
+        write_byte(&fd, byte);
+        assert_eq!(read_byte(&pipes[pipe].0), byte);
     }
     assert!(taken.is_empty(), "{taken:?}");
 }
