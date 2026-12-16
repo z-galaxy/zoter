@@ -84,7 +84,7 @@ async fn serve(mut passed: zoter::Passed) -> zoter::Result<()> {
     // Fails with `Error::NoManager` without `$NOTIFY_SOCKET`, as when systemd didn't start the
     // service, which serves without a hand-over then. Fails otherwise if systemd keeps no store
     // for the service that can hold a hand-over, or passed it no socket of socket activation.
-    let mut store = match zoter::Store::from_env("example", &passed) {
+    let mut store = match zoter::Store::from_env("example", Some(&passed)) {
         Ok(store) => store,
         Err(zoter::Error::NoManager) => return serve_without_a_store(passed).await,
         Err(e) => return Err(e),
@@ -132,6 +132,10 @@ from a service that it does take them from but keeps no store for, as one of `Ty
 (`Error::NoStore`), and from a service that has a store but was passed no socket
 (`Error::NoSocket`). A service that also runs without systemd goes on without a hand-over on the
 first.
+
+A D-Bus service has no socket unit: it connects to a bus, and its clients wait for it in the bus.
+It passes `Store::from_env` `None` in place of what systemd passed, which skips the check for a
+socket, and it has to be bus-activatable in place of the socket unit (decision 12).
 
 ## API
 
@@ -237,10 +241,11 @@ impl Store {
     /// takes `$FDSTORE` FDs. It fails with `Error::NoManager` if `$NOTIFY_SOCKET` is unset or
     /// empty: systemd takes no notifications from the process, as when it doesn't run it. It
     /// fails with `Error::NoStore` if `$FDSTORE` is unset or not a number, and with
-    /// `Error::StoreTooSmall` if it is less than 2 (the state memfd and a queue socket). It fails
-    /// with `Error::NoSocket` if `passed`, what systemd passed the service, was created with
-    /// nothing but what is stored under the key, if that.
-    pub fn from_env(key: &str, passed: &Passed) -> zoter::Result<Self>;
+    /// `Error::StoreTooSmall` if it is less than 2 (the state memfd and a queue socket). Given
+    /// `passed`, what systemd passed the service, it fails with `Error::NoSocket` if that was
+    /// created with nothing but what is stored under the key, if that. A service whose clients
+    /// wait in a bus, such as a D-Bus service, passes `None`, which skips the check (decision 12).
+    pub fn from_env(key: &str, passed: Option<&Passed>) -> zoter::Result<Self>;
     /// Take over from the previous instance: take the FDs stored under the key out of `passed`,
     /// remove them from the store, and read the whole hand-over that they hold, if any. It fails
     /// with `Error::Io` of `EMFILE` if the FDs don't fit under the process's soft limit of open
@@ -413,11 +418,13 @@ Creating the store:
   check judges the number, for it and for `testing::store` alike, so a `$FDSTORE` of 0, which
   systemd never sets, fails as a size of 0 does.
 - systemd passed the service nothing but what is stored under the key, if that, so no socket of
-  socket activation: `Store::from_env` fails with `Error::NoSocket`, after the checks above. It
-  goes by what `passed` was created with, whatever was taken out of it since, and counts a name
-  under another key as a socket.
+  socket activation: `Store::from_env`, given what systemd passed, fails with `Error::NoSocket`,
+  after the checks above. It goes by what `passed` was created with, whatever was taken out of it
+  since, and counts a name under another key as a socket. Given `None`, it makes the other checks
+  alone, in the same order.
 
-Either way the service has no `Store`, so it neither takes over nor hands over.
+If any of these checks fails, the service has no `Store`, so it neither takes over nor hands
+over.
 
 Taking over:
 
@@ -509,7 +516,8 @@ lands first; zbus and busd then follow, in that order, and zlink alongside them.
   `serve_at` as usual) neither requests those names nor adds those rules again. How the streams
   of proxies take part, whose messages are signals, is for zbus's own design of it. A service
   then hands its connection over as an item of its hand-over (`Store::hand_over`), with its own
-  state, which it saves its own way.
+  state, which it saves its own way. It has no socket unit, so it passes `Store::from_env` `None`
+  (decision 12).
 
 ### zlink
 
@@ -594,14 +602,33 @@ restarts. It is free on crates.io, and its repository is `z-galaxy/zoter`.
     went with it: only tests and benchmarks created a `Store` that way, so `testing::store` does
     it for them, from the address of the notification socket. Tests wait for the fake manager
     with `Manager::barrier` in place of `Manager::notifier`.
-12. A `Store` needs socket activation (`Error::NoSocket`). `READY=1` is sent at take-over, which is
-    before the service listens unless systemd holds its socket, so that the units ordered after the
-    service, and its `ExecStartPost=`, would otherwise find no socket to connect to. A readiness
-    call of the service's own, to send `READY=1` once it listens, was decided against: it is one
-    more thing for a service to call in the right order, and it exposes the notification, which
-    decision 11 keeps private. The service unit needs `Requires=` on the socket unit, as
-    systemd.socket(5) says: "No implicit WantedBy= or RequiredBy= dependency from the socket to
-    the service is added. This means that the service may be started without the socket".
+12. `Store::from_env`, given what systemd passed, needs socket activation (`Error::NoSocket`).
+    `READY=1` is sent at take-over, which is before the service listens unless systemd holds its
+    socket, so that the units ordered after the service, and its `ExecStartPost=`, would otherwise
+    find no socket to connect to. A readiness call of the service's own, to send `READY=1` once it
+    listens, was decided against: it is one more thing for a service to call in the right order,
+    and it exposes the notification, which decision 11 keeps private. The service unit needs
+    `Requires=` on the socket unit, as systemd.socket(5) says: "No implicit WantedBy= or
+    RequiredBy= dependency from the socket to the service is added. This means that the service may
+    be started without the socket".
+
+    A D-Bus service has no socket unit, as it connects to a bus, which its clients send their calls
+    to it through, so zoter 0.2's `Store::from_env`, which always checked for a socket, refused it a
+    store. From 0.3 on, `Store::from_env` takes what systemd passed as an `Option`, and gives a
+    D-Bus service, which passes `None`, a store without the check. A second constructor without the
+    check was weighed, and gave way to the one constructor, so that a service has one way to create
+    its store, and says in that call whether its clients wait for it in a socket. That costs a minor
+    version of zoter, which is at 0.x, and a change to the services that create a store, which pass
+    `Some(&passed)` where they passed `&passed`. On a restart, the next instance of a D-Bus service
+    goes on with the connection of the previous one, and so with its names, and the calls that come
+    meanwhile wait in that connection. On a start afresh, `READY=1` comes before it has its name, so
+    bus activation takes the place of the socket unit: a D-Bus service file whose `SystemdService=`
+    names the unit lets the bus hold the calls to the name until the service has it, but for those
+    that ask it not to start a service (`NO_AUTO_START`), which fail meanwhile. The unit is of
+    `Type=notify`: systemd takes a unit of `Type=dbus` for started only once its name changes owner,
+    which no restart through the store makes it do. A readiness call stays decided against, for the
+    reasons above, and `from_env` keeps its check for the services that pass it what systemd passed
+    them, which guards those that have a socket of their own.
 
 ## The plan
 
