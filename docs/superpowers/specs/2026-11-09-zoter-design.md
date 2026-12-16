@@ -505,18 +505,17 @@ lands first; zbus and busd then follow, in that order, and zlink alongside them.
   of its own `saved_len`, `save`, `fds` and `restore`, so that it has one API for its record. The
   feature depends on the crate. `MessageStream::hand_over`, `Builder::take_over` and
   `Connection::prepare_hand_over` stay as they are, but for the platforms: they are about D-Bus.
-- D-Bus services, next: today only a connection whose messages all go through the stream of
-  `Builder::build_message_stream` can be handed over, which suits a bus, but not a service with
-  an object server and proxies. Such a service needs, with the `service` feature,
-  `Connection::hand_over(&self) -> Result<Handover>`: the object server stops dispatching method
-  calls, those under way are answered, and the connection is taken apart, with the calls not yet
-  dispatched among its messages. The record also has to carry what zbus knows of the connection
-  on the bus side: the well-known names that it owns or queues for, and its match rules with
-  their counts, so that the connection that takes over (`Builder::take_over`, then `name` and
-  `serve_at` as usual) neither requests those names nor adds those rules again. How the streams
-  of proxies take part, whose messages are signals, is for zbus's own design of it. A service
-  then hands its connection over as an item of its hand-over (`Store::hand_over`), with its own
-  state, which it saves its own way. It has no socket unit, so it passes `Store::from_env` `None`
+- D-Bus services: on 9 Nov 2026, when this was written, only a connection whose messages all went
+  through the stream of `Builder::build_message_stream` could be handed over, which suited a bus,
+  but not a service with an object server and proxies. Since zbus 6.4.0 (20 Nov 2026), zbus hands
+  such a service over too, through `Connection::hand_over(self) -> Result<Handover>`: the object
+  server stops dispatching method calls, those under way are answered, and the connection is taken
+  apart, with the calls not yet dispatched among its messages. What becomes of the names and the
+  match rules that the bus keeps for the connection is zbus's to say, in the docs of its
+  `connection::handover` module, under "What a bus keeps"
+  (https://docs.rs/zbus/latest/zbus/connection/handover/index.html#what-a-bus-keeps). A service
+  hands its connection over as an item of its hand-over (`Store::hand_over`), with its own state,
+  which it saves its own way. It has no socket unit, so it passes `Store::from_env` `None`
   (decision 12).
 
 ### zlink
