@@ -67,13 +67,15 @@ pub enum Error {
     },
     /// systemd passed the service no socket of socket activation.
     ///
-    /// [`Store::from_env`](crate::Store::from_env) fails with it if systemd passed nothing but
-    /// what is stored under the key of the store, if that. A service tells systemd that it has
-    /// started as it takes over, before it has restored what it took over, which only holds where
-    /// its clients can wait for it meanwhile, in a socket that systemd keeps. So the service needs
-    /// a socket unit, and `Requires=` on it in its own unit: systemd otherwise starts the service
-    /// without the socket where the socket unit isn't active. Converted into an [`io::Error`], it
-    /// has the kind [`io::ErrorKind::Unsupported`].
+    /// [`Store::from_env`](crate::Store::from_env), given what systemd passed, fails with it if
+    /// systemd passed nothing but what is stored under the key of the store, if that. A service
+    /// tells systemd that it has started as it takes over, before it has restored what it took
+    /// over, which only holds where its clients can wait for it meanwhile, in a socket that systemd
+    /// keeps. So the service needs a socket unit, and `Requires=` on it in its own unit: systemd
+    /// otherwise starts the service without the socket where the socket unit isn't active. A
+    /// service whose clients wait for it elsewhere, such as a D-Bus service, whose clients wait in
+    /// the bus, passes `None` to `Store::from_env` instead, which doesn't fail with this then.
+    /// Converted into an [`io::Error`], it has the kind [`io::ErrorKind::Unsupported`].
     NoSocket,
     /// The store has no room for the file descriptors of this hand-over.
     ///
@@ -153,8 +155,9 @@ impl fmt::Display for Error {
             ),
             Self::NoSocket => f.write_str(
                 "systemd passed the service no socket of socket activation: add a socket unit for \
-                 the service, and `Requires=` on it to the unit of the service, so that systemd \
-                 never starts the service without it",
+                 the service, with `Requires=` on it in the unit of the service; a service whose \
+                 clients wait in a bus, such as a D-Bus service, passes `None` to \
+                 `Store::from_env` instead",
             ),
             Self::StoreFull => f.write_str(
                 "the file descriptor store takes too few file descriptors for those of the \

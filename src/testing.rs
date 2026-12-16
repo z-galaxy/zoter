@@ -361,8 +361,8 @@ impl Drop for Manager {
 }
 
 /// The store of a service whose manager takes notifications at `notify_socket`, under `key`,
-/// which takes `max` file descriptors: the one that [`Store::from_env`] gives a service whose
-/// `$NOTIFY_SOCKET` is `notify_socket` and whose `$FDSTORE` is `max`.
+/// which takes `max` file descriptors: the one that [`Store::from_env`] gives, without what systemd
+/// passed, a service whose `$NOTIFY_SOCKET` is `notify_socket` and whose `$FDSTORE` is `max`.
 ///
 /// It is for a service that a test runs in its own process, where the environment tells nothing
 /// of the manager. The test gives it the [`notify_socket`](Manager::notify_socket) and the
