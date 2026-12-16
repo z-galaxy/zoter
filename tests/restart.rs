@@ -31,8 +31,8 @@ fn restart() {
 
     let mut manager = Manager::new().unwrap();
     let path = env::temp_dir().join(format!("zoter-restart-{}", std::process::id()));
-    let _removed = Removed(path.clone());
     let listener = UnixListener::bind(&path).unwrap();
+    let _removed = Removed(path.clone());
     manager.add_socket(SOCKET, OwnedFd::from(listener));
 
     let mut first = spawn(&manager);
@@ -117,7 +117,9 @@ fn read_line(replies: &mut BufReader<UnixStream>) -> String {
     line.trim_end().to_owned()
 }
 
-/// A file that is removed when dropped.
+/// A file that is removed when dropped. Create it only after `bind` succeeds: runs of the test in
+/// different PID namespaces can share a process ID and a temporary directory, so a socket that is
+/// there already may be another run's.
 struct Removed(PathBuf);
 
 impl Drop for Removed {
