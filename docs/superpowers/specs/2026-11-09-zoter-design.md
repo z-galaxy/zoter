@@ -508,15 +508,19 @@ lands first; zbus and busd then follow, in that order, and zlink alongside them.
 - D-Bus services: on 9 Nov 2026, when this was written, only a connection whose messages all went
   through the stream of `Builder::build_message_stream` could be handed over, which suited a bus,
   but not a service with an object server and proxies. Since zbus 6.4.0 (20 Nov 2026), zbus hands
-  such a service over too, through `Connection::hand_over(self) -> Result<Handover>`: the object
-  server stops dispatching method calls, those under way are answered, and the connection is taken
-  apart, with the calls not yet dispatched among its messages. What becomes of the names and the
-  match rules that the bus keeps for the connection is zbus's to say, in the docs of its
-  `connection::handover` module, under "What a bus keeps"
-  (https://docs.rs/zbus/latest/zbus/connection/handover/index.html#what-a-bus-keeps). A service
-  hands its connection over as an item of its hand-over (`Store::hand_over`), with its own state,
-  which it saves its own way. It has no socket unit, so it passes `Store::from_env` `None`
-  (decision 12).
+  such a service over too, through `Connection::hand_over`: the object server stops dispatching
+  method calls, those under way are answered, and the connection is taken apart, with the calls
+  not yet dispatched among its messages. What becomes of the names and the match rules that the
+  bus keeps for the connection is zbus's to say, in the docs of its `connection::handover` module,
+  under "What a bus keeps"
+  (https://docs.rs/zbus/latest/zbus/connection/handover/index.html#what-a-bus-keeps). A D-Bus
+  service has no socket unit, so it passes `Store::from_env` `None` (decision 12). Up to zbus 6.7,
+  the method handed the connection back (`Connection::hand_over(self) -> Result<Handover>`), for
+  the service to store as an item of its hand-over, with its own state. For zbus 6.8.0,
+  z-galaxy/zbus#2230 (16 Dec 2026) has zbus store it itself, given the store
+  (`Connection::hand_over(self, store) -> Result<Stored>`, and `MessageStream::hand_over`
+  likewise), with the states of the service's interfaces in its record, and has
+  `Builder::take_over` go on from what the store kept, so `connection::Handover` is zbus's own.
 
 ### zlink
 
