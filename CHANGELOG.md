@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.0 - 2026-12-17
+
+### 💥 Breaking
+- Make Store::from_env's Passed optional, for D-Bus services.
+
+### 📝 Documentation
+- Say in CONTRIBUTING.md that an AI agent reviews pull requests.
+- Spell out the commit message guidelines in CONTRIBUTING.md.
+
+### ⚙️ Other
+- 📄 Remove stale async-broadcast notice from LICENSE.
+
+### ✅ Testing
+- Remove the socket file of the restart test only once it's bound.
+
 ## 0.2.1 - 2026-12-12
 
 ### ♻️ Changed
