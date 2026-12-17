@@ -29,13 +29,14 @@ use crate::{
 /// next instance, under the same key, as a [`Restored`]. Several keys keep several hand-overs
 /// apart, in one store.
 ///
-/// A service needs three things, without which there is no `Store`, as
-/// [`from_env`](Self::from_env) tells. It needs a socket unit, which has systemd keep the socket
-/// that the service listens on, and the clients that connect meanwhile, while no instance runs, and
-/// `Requires=` on it in the unit of the service, as systemd otherwise starts the service without
-/// the socket where the socket unit isn't active. It needs `FileDescriptorStoreMax=` of 2 at least,
-/// for systemd to keep a store. And it needs systemd 254 or later, which tells the service how many
-/// file descriptors the store takes, in `$FDSTORE`.
+/// A service needs three things to restart through its store, as [`from_env`](Self::from_env)
+/// tells. It needs a place where its clients wait for it while no instance runs. For a service that
+/// listens on a socket, that is a socket unit, which has systemd keep the socket, and the clients
+/// that connect meanwhile, with `Requires=` on it in the unit of the service, as systemd otherwise
+/// starts the service without the socket where the socket unit isn't active. For a D-Bus service,
+/// which connects to a bus rather than listen, that is the bus. It needs `FileDescriptorStoreMax=`
+/// of 2 at least, for systemd to keep a store. And it needs systemd 254 or later, which tells the
+/// service how many file descriptors the store takes, in `$FDSTORE`.
 ///
 /// # What the store holds
 ///
@@ -74,10 +75,15 @@ impl Store {
     /// takes as many file descriptors as `$FDSTORE` tells. systemd sets both for a service whose
     /// unit has a `FileDescriptorStoreMax=` above 0, `$FDSTORE` from version 254 on.
     ///
-    /// `passed` is what systemd passed the service, as [`Passed::from_env`] takes it. The store is
-    /// only for a service that systemd passed a socket of socket activation, for the reason that
-    /// [`take_over`](Self::take_over) gives. What was taken out of `passed` before doesn't matter:
-    /// this goes by what `passed` was created with.
+    /// `passed` is what systemd passed the service, as [`Passed::from_env`] takes it, for a service
+    /// whose clients wait for it in a socket of socket activation while no instance runs: the store
+    /// is then only for a service that systemd passed such a socket, for the reason that
+    /// [`take_over`](Self::take_over) gives. Such a service passes `Some` whatever systemd passed
+    /// it, nothing included, which is what this fails on. What was taken out of `passed` before
+    /// doesn't matter: this goes by what `passed` was created with. Only a service whose clients
+    /// wait for it elsewhere passes `None`, and sees to it itself that they can wait, as a D-Bus
+    /// service does through the bus (below). Both kinds of service then take over with what
+    /// systemd passed them, through [`take_over`](Self::take_over).
     ///
     /// The key is 1 to 200 printable ASCII characters other than `:` and `/`. For any other key,
     /// this fails with [`Error::InvalidName`].
@@ -91,11 +97,11 @@ impl Store {
     /// or is older than 254. It fails with [`Error::StoreTooSmall`] if `$FDSTORE` is less than 2,
     /// the fewest that a hand-over takes: the memfd and a queue socket.
     ///
-    /// It fails with [`Error::NoSocket`] if systemd passed the service nothing but what is stored
-    /// under the key, if that. A file descriptor under any other name counts as a socket, even one
-    /// that is stored under another key, which this doesn't tell from a socket. The checks run in
-    /// the order above, so a service that lacks both a store and a socket is told of the store
-    /// first.
+    /// Given `passed`, it fails with [`Error::NoSocket`] if systemd passed the service nothing but
+    /// what is stored under the key, if that. A file descriptor under any other name counts as a
+    /// socket, even one that is stored under another key, which this doesn't tell from a socket.
+    /// The checks run in the order above, so a service that lacks both a store and a socket is told
+    /// of the store first.
     ///
     /// `$NOTIFY_SOCKET` is the path of a socket if it starts with a `/`, and the name of an
     /// abstract socket, after the `@`, if it starts with one. A `/` or an `@` alone names nothing,
@@ -104,11 +110,27 @@ impl Store {
     /// with [`Error::Environment`] too, like any other address that is neither a path nor an
     /// abstract name. A name too long for a socket address, of more than 107 bytes, fails with
     /// [`Error::Io`] of `ENAMETOOLONG`.
-    pub fn from_env(key: &str, passed: &Passed) -> Result<Self> {
+    ///
+    /// # D-Bus services
+    ///
+    /// A D-Bus service connects to a bus rather than listen, so it has no socket unit, and passes
+    /// `None`. Its clients send their calls to it through the bus, and wait there. On a restart,
+    /// the next instance goes on with the connection of the previous one, and so with its names,
+    /// and the calls that came meanwhile wait for it in the connection. On a start afresh, the
+    /// service is yet to have its name as it takes over, so the bus has to be able to start the
+    /// service: it then holds the calls to the name until the service has it, but for those that
+    /// ask it not to start a service (`NO_AUTO_START`), which fail meanwhile. A D-Bus service file
+    /// whose `SystemdService=` names the unit of the service has the bus start it. The unit is of
+    /// `Type=notify`, as for any service that hands over, and not of `Type=dbus`, whose start
+    /// systemd takes as done only once the name changes owner, which no restart through the store
+    /// makes it do.
+    pub fn from_env(key: &str, passed: Option<&Passed>) -> Result<Self> {
         let notifier = Notifier::from_env()?.ok_or(Error::NoManager)?;
         let max = fd_store_max().ok_or(Error::NoStore)?;
         let store = Self::with_notifier(notifier, key, max)?;
-        if !passed.had_other_than(&format!("{key}/")) {
+        if let Some(passed) = passed
+            && !passed.had_other_than(&format!("{key}/"))
+        {
             return Err(Error::NoSocket);
         }
 
@@ -142,8 +164,10 @@ impl Store {
     /// hand-over that fails to be taken over, the service starts afresh. So a service takes over
     /// each time it starts, and tells systemd nothing of its start itself. Its clients wait for
     /// it meanwhile in the sockets of socket activation, which systemd keeps, and in those that
-    /// it takes over. That is why there is no `Store` without such a socket
-    /// ([`Error::NoSocket`]). A failure to tell systemd only logs a warning.
+    /// it takes over. That is why [`from_env`](Self::from_env), given what systemd passed, gives no
+    /// `Store` without such a socket ([`Error::NoSocket`]). The clients of a service that has none
+    /// wait elsewhere, as those of a D-Bus service wait in the bus, which `from_env` tells of. A
+    /// failure to tell systemd only logs a warning.
     pub fn take_over(&mut self, passed: &mut Passed) -> Result<Option<Restored>> {
         let restored = self.take_handover(passed);
         // With the hand-over or without it, the service goes on from here, so it has started.

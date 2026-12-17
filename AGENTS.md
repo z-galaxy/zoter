@@ -75,7 +75,8 @@ src/
 ├── testing.rs     # [testing feature] Manager: a fake service manager for tests; store: the
 │                  # store of a service that a test runs in its own process
 └── test_utils.rs  # What the unit tests share, such as running a test in a process of its own
-tests/restart.rs   # [testing feature] A restart end to end: the test binary is the service
+tests/restart.rs   # [testing feature] Restarts end to end, with a socket and without one: the
+                   # test binary is the service
 benches/handover.rs # [testing feature] What storing a hand-over and taking it over cost
 ```
 
@@ -83,11 +84,12 @@ benches/handover.rs # [testing feature] What storing a hand-over and taking it o
 of the state and of the items in the queues of sockets, stored under `<key>/fds`, as many as that
 takes. `Store::take_over` takes the names of its key out of `Passed`, removes them from the store
 first, maps the memfd, and takes the FDs out of the queues by their indexes. Then it tells systemd
-that the service has started (`READY=1`), whatever came of that, so that no service has to. A
-`Store` is created only for a service that systemd passed a socket (`Error::NoSocket`), judged on
-what `Passed` was created with. The tests that take FDs from 3 on, change the environment or the
-limit of open FDs, or fork children that don't exec, run in a process of their own
-(`test_utils::in_own_process`).
+that the service has started (`READY=1`), whatever came of that, so that no service has to.
+`Store::from_env`, given a `Passed`, creates a `Store` only for a service that systemd passed a
+socket (`Error::NoSocket`), judged on what the `Passed` was created with; given `None`, for a
+service whose clients wait in a bus, such as a D-Bus service, it skips that check. The tests that
+take FDs from 3 on, change the environment or the limit of open FDs, or fork children that don't
+exec, run in a process of their own (`test_utils::in_own_process`).
 
 ## Development Guidelines
 

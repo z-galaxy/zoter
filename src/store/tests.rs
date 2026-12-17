@@ -417,7 +417,7 @@ fn from_the_environment() {
     }
 
     let passed = passed(&["web"]);
-    let store = Store::from_env(KEY, &passed).unwrap();
+    let store = Store::from_env(KEY, Some(&passed)).unwrap();
     assert_eq!(store.max, 16);
     // A number that `$FDSTORE` tells is judged as one that `testing::store` is given: a
     // hand-over doesn't fit in a store that takes fewer than 2 file descriptors.
@@ -425,7 +425,7 @@ fn from_the_environment() {
         // SAFETY: The test runs in a process of its own, which has no other thread that reads or
         // writes the environment. So do the ones below.
         unsafe { env::set_var("FDSTORE", max.to_string()) };
-        let error = Store::from_env(KEY, &passed).unwrap_err();
+        let error = Store::from_env(KEY, Some(&passed)).unwrap_err();
         assert!(
             matches!(error, Error::StoreTooSmall { max: too_few } if too_few == max),
             "{max}: {error:?}"
@@ -436,7 +436,7 @@ fn from_the_environment() {
     for value in ["", "-1", "x", "1.5", " 1", "99999999999999999999"] {
         // SAFETY: As above.
         unsafe { env::set_var("FDSTORE", value) };
-        let error = Store::from_env(KEY, &passed).unwrap_err();
+        let error = Store::from_env(KEY, Some(&passed)).unwrap_err();
         assert!(
             matches!(error, Error::NoStore),
             "$FDSTORE={value:?}: {error:?}"
@@ -444,7 +444,7 @@ fn from_the_environment() {
     }
     // SAFETY: As above.
     unsafe { env::remove_var("FDSTORE") };
-    let error = Store::from_env(KEY, &passed).unwrap_err();
+    let error = Store::from_env(KEY, Some(&passed)).unwrap_err();
     assert!(matches!(error, Error::NoStore), "{error:?}");
     assert!(
         error.to_string().contains("`FileDescriptorStoreMax=`"),
@@ -465,7 +465,7 @@ fn from_the_environment() {
                     None => env::remove_var("NOTIFY_SOCKET"),
                 }
             }
-            let error = Store::from_env(KEY, &passed).unwrap_err();
+            let error = Store::from_env(KEY, Some(&passed)).unwrap_err();
             assert!(
                 matches!(error, Error::NoManager),
                 "$NOTIFY_SOCKET={socket:?} $FDSTORE={fd_store:?}: {error:?}"
@@ -474,19 +474,23 @@ fn from_the_environment() {
     }
 }
 
-/// A store needs a socket of socket activation: something systemd passed other than what is stored
-/// under its key.
+/// A store that `Store::from_env` is given what systemd passed for needs a socket of socket
+/// activation: something systemd passed other than what is stored under its key. One that it is
+/// given `None` for, for a service whose clients wait in a bus, needs none.
 #[test]
-fn no_store_without_a_socket() {
+fn only_a_store_given_what_was_passed_needs_a_socket() {
     let exports = "NOTIFY_SOCKET=/run/systemd/notify FDSTORE=16";
-    if !in_own_process("store::tests::no_store_without_a_socket", exports) {
+    if !in_own_process(
+        "store::tests::only_a_store_given_what_was_passed_needs_a_socket",
+        exports,
+    ) {
         return;
     }
 
     let state = format!("{KEY}/state");
     let fds = format!("{KEY}/fds");
     let no_socket = |names: &[&str]| {
-        let error = Store::from_env(KEY, &passed(names)).unwrap_err();
+        let error = Store::from_env(KEY, Some(&passed(names))).unwrap_err();
         assert!(matches!(error, Error::NoSocket), "{names:?}: {error:?}");
         assert!(error.to_string().contains("`Requires=`"), "{error}");
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::Unsupported);
@@ -496,12 +500,18 @@ fn no_store_without_a_socket() {
     no_socket(&[&state, &fds]);
     no_socket(&[&fds, &fds, &state]);
 
-    assert_eq!(Store::from_env(KEY, &passed(&["web"])).unwrap().max, 16);
-    assert!(Store::from_env(KEY, &passed(&["web", &state, &fds])).is_ok());
-    assert!(Store::from_env(KEY, &passed(&[&state, "web"])).is_ok());
+    assert_eq!(
+        Store::from_env(KEY, Some(&passed(&["web"]))).unwrap().max,
+        16
+    );
+    assert!(Store::from_env(KEY, Some(&passed(&["web", &state, &fds]))).is_ok());
+    assert!(Store::from_env(KEY, Some(&passed(&[&state, "web"]))).is_ok());
     // A name that only starts as the key does is another key's, which counts as a socket.
-    assert!(Store::from_env(KEY, &passed(&["test"])).is_ok());
-    assert!(Store::from_env(KEY, &passed(&[&format!("{KEY}x/state")])).is_ok());
+    assert!(Store::from_env(KEY, Some(&passed(&["test"]))).is_ok());
+    assert!(Store::from_env(KEY, Some(&passed(&[&format!("{KEY}x/state")]))).is_ok());
+
+    // The clients of a service that has no socket, such as a D-Bus service, wait in a bus.
+    assert_eq!(Store::from_env(KEY, None).unwrap().max, 16);
 }
 
 /// A store is made whether or not the socket was taken out of `passed` before, as a service takes
@@ -517,7 +527,7 @@ fn store_with_the_socket_taken_before() {
     assert!(passed.take("web").is_some());
     assert!(passed.take_prefixed(&format!("{KEY}/")).len() == 1);
     assert!(passed.is_empty());
-    assert!(Store::from_env(KEY, &passed).is_ok());
+    assert!(Store::from_env(KEY, Some(&passed)).is_ok());
 }
 
 /// A file descriptor under the name of another key counts as a socket.
@@ -529,11 +539,12 @@ fn store_with_a_name_under_another_key() {
     }
 
     let passed = passed(&["other/state", "other/fds"]);
-    assert!(Store::from_env(KEY, &passed).is_ok());
+    assert!(Store::from_env(KEY, Some(&passed)).is_ok());
 }
 
 /// The error for a missing store comes before that for a missing socket, and that for a missing
-/// manager before both.
+/// manager before both. A store given no `Passed` fails as one given one does, but for the
+/// socket.
 #[test]
 fn the_checks_of_from_env_come_in_order() {
     let exports = "NOTIFY_SOCKET=/run/systemd/notify";
@@ -545,24 +556,34 @@ fn the_checks_of_from_env_come_in_order() {
     }
 
     let nothing = passed(&[]);
-    let error = Store::from_env(KEY, &nothing).unwrap_err();
-    assert!(matches!(error, Error::NoStore), "{error:?}");
+    let errors = |key| {
+        [
+            Store::from_env(key, Some(&nothing)).unwrap_err(),
+            Store::from_env(key, None).unwrap_err(),
+        ]
+    };
+    for error in errors(KEY) {
+        assert!(matches!(error, Error::NoStore), "{error:?}");
+    }
     // SAFETY: The test runs in a process of its own, which has no other thread that reads or
     // writes the environment.
     unsafe { env::set_var("FDSTORE", "1") };
-    let error = Store::from_env(KEY, &nothing).unwrap_err();
-    assert!(
-        matches!(error, Error::StoreTooSmall { max: 1 }),
-        "{error:?}"
-    );
+    for error in errors(KEY) {
+        assert!(
+            matches!(error, Error::StoreTooSmall { max: 1 }),
+            "{error:?}"
+        );
+    }
     // SAFETY: As above.
     unsafe { env::set_var("FDSTORE", "16") };
-    let error = Store::from_env("bad/key", &nothing).unwrap_err();
-    assert!(matches!(error, Error::InvalidName(_)), "{error:?}");
+    for error in errors("bad/key") {
+        assert!(matches!(error, Error::InvalidName(_)), "{error:?}");
+    }
     // SAFETY: As above.
     unsafe { env::remove_var("NOTIFY_SOCKET") };
-    let error = Store::from_env(KEY, &nothing).unwrap_err();
-    assert!(matches!(error, Error::NoManager), "{error:?}");
+    for error in errors(KEY) {
+        assert!(matches!(error, Error::NoManager), "{error:?}");
+    }
 }
 
 /// What systemd passed, as these names: each is a pipe.

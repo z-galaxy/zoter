@@ -26,7 +26,7 @@ A service that stops hands its state and the connections of its clients over to 
 instance, through the file descriptor store that systemd keeps for the service across its
 restarts. The clients notice nothing but a pause: the next instance serves them on the same
 connections, from where the previous one stopped, while those that connect meanwhile wait in the
-socket of socket activation, which systemd keeps open.
+socket of socket activation, which systemd keeps open, or, for a D-Bus service, in the bus.
 
 zoter does what a service needs for that, except what depends on the service's protocol, such as
 D-Bus or Varlink:
@@ -65,10 +65,10 @@ fn main() -> zoter::Result<()> {
     let mut passed = unsafe { Passed::from_env() }?;
 
     // The store that systemd keeps for the service, which the units below have it keep, for a
-    // service that systemd passed a socket. Without systemd there is none, and the example stops
-    // here. A service may as well serve on without a store then, and disconnect its clients as it
-    // stops.
-    let mut store = match Store::from_env("example", &passed) {
+    // service that systemd passed a socket, which `Some(&passed)` checks for. Without systemd there
+    // is none, and the example stops here. A service may as well serve on without a store then,
+    // and disconnect its clients as it stops.
+    let mut store = match Store::from_env("example", Some(&passed)) {
         Ok(store) => store,
         Err(Error::NoManager) => return Ok(()),
         Err(e) => return Err(e),
@@ -132,6 +132,46 @@ activation, which `Requires=` on the socket unit sees to, there is none either, 
 [`Error::NoSocket`]: the service tells systemd that it has started as it takes over, and its
 clients wait in the socket meanwhile.
 
+## D-Bus services
+
+A D-Bus service has no socket of its own: it connects to a bus, which its clients send their calls
+to it through. While it restarts, the calls wait for it in the bus: its next instance goes on with
+the connection of the previous one, which zbus hands over, and so with its names. Such a service
+passes [`Store::from_env`] `None` in place of what systemd passed, so that it doesn't check for a
+socket, and goes on as above.
+
+On a start afresh, the service tells systemd that it has started before it has its name, so the
+bus has to be able to start the service, for the calls that come in the meantime: the bus holds
+them until the service has the name, but for those that ask it not to start a service
+(`NO_AUTO_START`, as `busctl --auto-start=no` sends), which fail meanwhile. A D-Bus service file
+whose `SystemdService=` names the unit has the bus start it through systemd. The files of a D-Bus
+service that restarts so, `example`, are:
+
+```ini
+# /usr/share/dbus-1/system-services/org.example.Example.service
+[D-BUS Service]
+Name=org.example.Example
+# The bus has systemd start the service, and holds the calls to the name meanwhile.
+Exec=/bin/false
+User=root
+SystemdService=example.service
+```
+
+```ini
+# example.service
+[Service]
+# The service has started once it took over, which zoter tells systemd. `Type=dbus` would have
+# systemd wait for the name to change owner, which no restart through the store makes it do.
+Type=notify
+ExecStart=/usr/bin/example
+# The memfd of the hand-over, and a socket that holds its file descriptors.
+FileDescriptorStoreMax=2
+```
+
+On the system bus, these two files are not enough: its default policy lets no one, root included,
+own a name or call a service. A policy file of the service, in `/usr/share/dbus-1/system.d/`, has
+to let the user of the service own the name (`own`), and its callers call it (`send_destination`).
+
 ## Errors
 
 The fallible functions of zoter return a [`zoter::Result`]. The one exception is restoring an item,
@@ -143,7 +183,8 @@ wrong:
 * [`Error::NoStore`], [`Error::StoreTooSmall`] and [`Error::StoreFull`] name the unit setting to
   raise, `FileDescriptorStoreMax=`.
 * [`Error::NoSocket`] means that systemd passed the service no socket of socket activation, which
-  needs a socket unit, and `Requires=` on it in the unit of the service.
+  needs a socket unit, and `Requires=` on it in the unit of the service. A service whose clients
+  wait in a bus passes [`Store::from_env`] `None` instead.
 * [`Error::InvalidHandover`] and [`Error::UnsupportedHandover`] mean that the next instance can't
   take over the hand-over. It then starts afresh without it.
 * [`Error::Io`] is the error that the system returned, such as `EMFILE` when the file descriptors
