@@ -64,7 +64,7 @@ src/
 ├── notifier.rs    # Notifier, private: $NOTIFY_SOCKET, as sd_notify(3) has it, storing FDs,
 │                  # barriers
 ├── limit.rs       # raise_fd_limit
-├── store.rs       # Store: take_over and hand_over, queueing the FDs, the reserved FDs;
+├── store/mod.rs   # Store: take_over and hand_over, queueing the FDs, the reserved FDs;
 │                  # Stored: what a hand-over stored
 ├── store/tests.rs # Its tests, against testing::Manager in the test process
 ├── restored.rs    # Restored and RestoredItem: what was handed over, read in place

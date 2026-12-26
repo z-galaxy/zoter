@@ -39,6 +39,10 @@ tracing = ["dep:tracing"]
 # own process, for the tests of the restarts of services.
 testing = []
 
+[lints.clippy]
+# Use `<module>/mod.rs` when a module has submodules in separate files.
+self_named_module_files = "warn"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 # The system calls that neither std nor zocket makes, such as those of the memfd, and those of the
