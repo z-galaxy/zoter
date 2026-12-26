@@ -31,7 +31,8 @@ cargo test --all-features
 # Format code (requires nightly)
 cargo +nightly fmt --all
 
-# Lint with clippy
+# Lint with clippy, with the default features and then with every feature on
+cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 # Check that the crate builds without its default features (no `tracing`)
