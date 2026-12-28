@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use zocket::Socket;
+
 use crate::{
     Passed, Result, Store,
     notifier::Notifier,
@@ -452,11 +454,11 @@ fn process(state: &mut State, text: &str, fds: Vec<OwnedFd>) {
 
 /// The next notification that `socket` gets, with the file descriptors that come with it.
 fn receive(socket: &UnixDatagram) -> io::Result<(String, Vec<OwnedFd>)> {
-    let mut text = [0; MAX_NOTIFICATION];
-    let received = zocket::recvmsg(socket, &mut text)?;
-    let text = String::from_utf8_lossy(&text[..received.len]).into_owned();
+    let mut buffer = [0; MAX_NOTIFICATION];
+    let message = Socket::new(socket).recv(&mut buffer)?;
+    let text = String::from_utf8_lossy(&message.bytes()).into_owned();
 
-    Ok((text, received.fds))
+    Ok((text, message.into_fds()))
 }
 
 /// Whether `a` and `b` are of the same open file description, as systemd tells through `kcmp(2)`,

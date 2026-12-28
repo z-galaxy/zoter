@@ -2,11 +2,12 @@
 //! the store as one.
 
 use std::{
-    io::{self, IoSlice},
+    io,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
 
 use libc::c_int;
+use zocket::{Message, Socket};
 
 use crate::{
     Error, Result,
@@ -64,8 +65,8 @@ impl Queue {
         }
 
         let index = index.to_le_bytes();
-        let pushed = retry_on_intr(|| zocket::sendmsg(&self.sending, &[IoSlice::new(&index)], fds));
-        match pushed {
+        let message = Message::new(&index).with_fds(fds);
+        match retry_on_intr(|| Socket::new(&self.sending).send(&message)) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(e) => Err(e),
@@ -103,8 +104,9 @@ where
     set_nonblocking(socket)?;
     loop {
         let mut index = [0; INDEX_LEN];
-        let received = match retry_on_intr(|| zocket::recvmsg(socket, &mut index)) {
-            Ok(received) => received,
+        let message = match Socket::new(socket).recv(&mut index) {
+            Ok(message) => message,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             // The end that the file descriptors were pushed into is open still, somewhere, and
             // nothing more is queued.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -112,20 +114,18 @@ where
         };
         // Past the last datagram, as the end that they were pushed into is closed: every datagram
         // that a queue pushed has an index.
-        if received.len == 0 {
+        if message.bytes().is_empty() {
             return Ok(());
         }
-        if received.len != INDEX_LEN || received.truncated {
+        if message.bytes().len() != INDEX_LEN || message.is_truncated() {
             return Err(Error::InvalidHandover(
                 "a datagram that no queue of file descriptors pushed".to_owned(),
             ));
         }
 
-        each(
-            u64::from_le_bytes(index),
-            received.fds,
-            !received.control_truncated,
-        );
+        let all_came = !message.is_control_truncated();
+        let fds = message.into_fds();
+        each(u64::from_le_bytes(index), fds, all_came);
     }
 }
 
@@ -310,7 +310,7 @@ mod tests {
     fn other_datagrams_are_refused() {
         for datagram in [&b"an index and more"[..], b"short"] {
             let (sending, socket) = socketpair(0).unwrap();
-            let sent = zocket::sendmsg(&sending, &[IoSlice::new(datagram)], &[]).unwrap();
+            let sent = Socket::new(&sending).send(&Message::new(datagram)).unwrap();
             assert_eq!(sent, datagram.len());
 
             let error = take(socket.as_fd(), |index, _, _| panic!("{index} came")).unwrap_err();
