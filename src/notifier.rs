@@ -4,8 +4,7 @@
 use std::{
     env,
     ffi::OsStr,
-    io::{self, IoSlice},
-    mem,
+    io, mem,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd},
         linux::net::SocketAddrExt,
@@ -17,6 +16,8 @@ use std::{
     ptr,
     time::{Duration, Instant},
 };
+
+use zocket::{Message, Socket};
 
 use crate::{
     Error, Result,
@@ -193,8 +194,8 @@ impl Notifier {
             return Err(Error::os(libc::E2BIG));
         }
 
-        let state = [IoSlice::new(state.as_bytes())];
-        zocket::sendmsg_to(&self.socket, &state, fds, &self.address)?;
+        let message = Message::new(state.as_bytes()).with_fds(fds);
+        Socket::new(&self.socket).send_to(&message, &self.address)?;
 
         Ok(())
     }
@@ -538,13 +539,13 @@ mod tests {
 
         /// The next message: its text, and the file descriptors that come with it.
         fn receive(&self) -> (String, Vec<OwnedFd>) {
-            let mut text = [0; 8192];
-            let received = zocket::recvmsg(&self.socket, &mut text).unwrap();
-            assert!(!received.truncated && !received.control_truncated);
+            let mut buffer = [0; 8192];
+            let message = Socket::new(&self.socket).recv(&mut buffer).unwrap();
+            assert!(!message.is_truncated() && !message.is_control_truncated());
 
             (
-                String::from_utf8(text[..received.len].to_vec()).unwrap(),
-                received.fds,
+                String::from_utf8(message.bytes().into_owned()).unwrap(),
+                message.into_fds(),
             )
         }
     }
