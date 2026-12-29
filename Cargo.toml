@@ -22,7 +22,6 @@ exclude = [
     "AGENTS.md",
     "CLAUDE.md",
     "docs/",
-    "release-plz.toml",
 ]
 
 [package.metadata.docs.rs]
